@@ -22,6 +22,27 @@ from typing import Dict, List, Optional, Any
 # Root folder of repository
 BASE_DIR = Path(__file__).resolve().parent
 
+
+def _configure_stdio() -> None:
+    """Ensure UTF-8 output on Windows consoles and redirected cp1252 streams."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _safe_print(text: str = "", file=None) -> None:
+    """Print text safely even if a stream cannot encode Unicode symbols."""
+    target = file or sys.stdout
+    try:
+        print(text, file=target)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=target)
+
 # ANSI Color Codes
 CYAN = "\033[96m"
 GREEN = "\033[92m"
@@ -256,9 +277,10 @@ def execute_tool(tool_info: Dict[str, Any], args: List[str]):
 
 def list_tools(category_filter: Optional[str] = None):
     """Print tabular inventory of tools."""
+    _configure_stdio()
     current_cat = None
-    print(f"\n{BOLD}{'ID':<4} | {'Tool Name':<38} | {'File / Script':<38}{RESET}")
-    print("=" * 86)
+    _safe_print(f"\n{BOLD}{'ID':<4} | {'Tool Name':<38} | {'File / Script':<38}{RESET}")
+    _safe_print("=" * 86)
 
     for t in TOOLS_REGISTRY:
         if category_filter and category_filter.lower() not in t["category"].lower():
@@ -266,11 +288,11 @@ def list_tools(category_filter: Optional[str] = None):
 
         if t["category"] != current_cat:
             current_cat = t["category"]
-            print(f"\n{CYAN}{BOLD}📂 [{current_cat}]{RESET}")
+            _safe_print(f"\n{CYAN}{BOLD}📂 [{current_cat}]{RESET}")
 
-        print(f"{GREEN}{t['id']:<4}{RESET} | {BOLD}{t['name']:<38}{RESET} | {DIM}{t['file']:<38}{RESET}")
-        print(f"     └─ {t['description']}")
-    print()
+        _safe_print(f"{GREEN}{t['id']:<4}{RESET} | {BOLD}{t['name']:<38}{RESET} | {DIM}{t['file']:<38}{RESET}")
+        _safe_print(f"     └─ {t['description']}")
+    _safe_print()
 
 
 def search_tools(query: str):
@@ -368,6 +390,7 @@ def interactive_menu():
 
 
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         description="100 Python Automation Arsenal - Master Command Center",
         add_help=False

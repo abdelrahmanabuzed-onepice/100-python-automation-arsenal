@@ -1,5 +1,6 @@
 """Zero-network unit tests for 100-python-automation-arsenal."""
 
+import os
 import py_compile
 import subprocess
 import sys
@@ -21,6 +22,8 @@ def test_arsenal_cli_list_and_search():
         cwd=ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
     )
     assert res_list.returncode == 0
@@ -31,7 +34,26 @@ def test_arsenal_cli_list_and_search():
         cwd=ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
     )
     assert res_search.returncode == 0
     assert "pdf" in res_search.stdout.lower()
+
+
+def test_arsenal_cli_handles_cp1252_console():
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "arsenal.py"), "list"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "01_windows_sysadmin" in res.stdout
