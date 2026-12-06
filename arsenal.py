@@ -13,9 +13,11 @@ Usage:
 """
 
 import os
+import shlex
 import sys
 import subprocess
 import argparse
+import json
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
@@ -248,44 +250,57 @@ def print_banner():
 
 
 def find_tool(identifier: str) -> Optional[Dict[str, Any]]:
-    """Look up a tool by ID or by filename substring."""
+    """Look up a tool with exact-match priority (ID -> stem -> file -> name -> substring)."""
     clean_id = identifier.strip().lower()
+    if not clean_id:
+        return None
     for t in TOOLS_REGISTRY:
         if t["id"] == clean_id:
             return t
+    for t in TOOLS_REGISTRY:
         stem = Path(t["file"]).stem.lower()
-        if clean_id == stem or clean_id in t["name"].lower() or clean_id == t["file"].lower():
+        if clean_id in (stem, t["file"].lower(), t["name"].lower()):
+            return t
+    for t in TOOLS_REGISTRY:
+        stem = Path(t["file"]).stem.lower()
+        if clean_id in stem or clean_id in t["name"].lower():
             return t
     return None
 
 
-def execute_tool(tool_info: Dict[str, Any], args: List[str]):
-    """Run tool with python interpreter."""
+def execute_tool(tool_info: Dict[str, Any], args: List[str]) -> int:
+    """Run tool with python interpreter and return its exit code."""
     target_path = BASE_DIR / tool_info["file"]
     if not target_path.exists():
         print(f"{RED}[!] Error: Target script does not exist at {target_path}{RESET}", file=sys.stderr)
-        return
+        return 1
 
     cmd = [sys.executable, str(target_path)] + args
     print(f"\n{GREEN}[*] Launching: {tool_info['name']}{RESET}", flush=True)
     print(f"{DIM}[Command] {' '.join(cmd)}{RESET}\n", flush=True)
     try:
-        subprocess.run(cmd)
+        return subprocess.run(cmd).returncode
     except KeyboardInterrupt:
         print(f"\n{YELLOW}[*] Tool execution interrupted by user.{RESET}")
+        return 130
 
 
-def list_tools(category_filter: Optional[str] = None):
-    """Print tabular inventory of tools."""
+def list_tools(category_filter: Optional[str] = None, as_json: bool = False):
+    """Print tabular or JSON inventory of tools."""
     _configure_stdio()
+    filtered = [
+        t for t in TOOLS_REGISTRY
+        if not category_filter or category_filter.lower() in t["category"].lower()
+    ]
+    if as_json:
+        _safe_print(json.dumps(filtered, indent=2))
+        return
+
     current_cat = None
     _safe_print(f"\n{BOLD}{'ID':<4} | {'Tool Name':<38} | {'File / Script':<38}{RESET}")
     _safe_print("=" * 86)
 
-    for t in TOOLS_REGISTRY:
-        if category_filter and category_filter.lower() not in t["category"].lower():
-            continue
-
+    for t in filtered:
         if t["category"] != current_cat:
             current_cat = t["category"]
             _safe_print(f"\n{CYAN}{BOLD}📂 [{current_cat}]{RESET}")
@@ -295,8 +310,9 @@ def list_tools(category_filter: Optional[str] = None):
     _safe_print()
 
 
-def search_tools(query: str):
+def search_tools(query: str, as_json: bool = False):
     """Search registry by query string."""
+    _configure_stdio()
     q = query.lower()
     matches = []
     for t in TOOLS_REGISTRY:
@@ -306,19 +322,25 @@ def search_tools(query: str):
             any(q in k.lower() for k in t["keywords"])):
             matches.append(t)
 
-    print(f"\n{BOLD}Search Results for '{query}' ({len(matches)} tool(s) found):{RESET}")
-    print("=" * 75)
+    if as_json:
+        _safe_print(json.dumps(matches, indent=2))
+        return
+
+    _safe_print(f"\n{BOLD}Search Results for '{query}' ({len(matches)} tool(s) found):{RESET}")
+    _safe_print("=" * 75)
     for m in matches:
-        print(f"{GREEN}[#{m['id']}]{RESET} {BOLD}{m['name']}{RESET} ({CYAN}{m['category']}{RESET})")
-        print(f"   {m['description']}")
-        print(f"   {DIM}Tags: {', '.join(m['keywords'])}{RESET}\n")
+        _safe_print(f"{GREEN}[#{m['id']}]{RESET} {BOLD}{m['name']}{RESET} ({CYAN}{m['category']}{RESET})")
+        _safe_print(f"   {m['description']}")
+        _safe_print(f"   {DIM}Tags: {', '.join(m['keywords'])}{RESET}\n")
 
 
-def test_suite_health():
-    """Verify that all 20 tools execute clean --help without errors."""
+def test_suite_health() -> int:
+    """Verify that all registered tools execute clean --help without errors."""
     print(f"\n{BOLD}[*] Running System Diagnostic Gate on all {len(TOOLS_REGISTRY)} tools...{RESET}\n")
     passed = 0
     failed = 0
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
 
     print(f"{'ID':<4} | {'Tool Script':<50} | {'Status'}")
     print("-" * 70)
@@ -330,7 +352,15 @@ def test_suite_health():
             failed += 1
             continue
 
-        res = subprocess.run([sys.executable, str(target), "--help"], capture_output=True, text=True)
+        res = subprocess.run(
+            [sys.executable, str(target), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=20,
+        )
         if res.returncode == 0:
             print(f"{GREEN}{t['id']:<4}{RESET} | {t['file']:<50} | {GREEN}[PASS: 200 OK]{RESET}")
             passed += 1
@@ -341,6 +371,7 @@ def test_suite_health():
     print("\n" + "=" * 70)
     print(f"Suite Health Check: {GREEN}{passed} Passed{RESET}, {RED}{failed} Failed{RESET} out of {len(TOOLS_REGISTRY)} Tools.")
     print("=" * 70)
+    return 0 if failed == 0 else 1
 
 
 def interactive_menu():
@@ -381,7 +412,7 @@ def interactive_menu():
 
             print(f"\nSelected: {BOLD}{tool['name']}{RESET} ({tool['file']})")
             args_input = input(f"{BOLD}Enter CLI arguments (or leave blank for --help): {RESET}").strip()
-            args = args_input.split() if args_input else ["--help"]
+            args = shlex.split(args_input, posix=(os.name != "nt")) if args_input else ["--help"]
             execute_tool(tool, args)
             input(f"\n{DIM}Execution complete. Press Enter to return to menu...{RESET}")
         elif choice == "4":
@@ -391,12 +422,18 @@ def interactive_menu():
 
 def main():
     _configure_stdio()
+    if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help"):
+        _safe_print(__doc__)
+        return
+
     parser = argparse.ArgumentParser(
         description="100 Python Automation Arsenal - Master Command Center",
         add_help=False
     )
+    parser.add_argument("--json", dest="as_json", action="store_true",
+                        help="Emit structured JSON output for list/search")
     parser.add_argument("command", nargs="?", default=None,
-                        choices=["list", "run", "search", "test-all", "help"],
+                        choices=["list", "run", "search", "info", "test-all", "help"],
                         help="Action to perform")
     parser.add_argument("target", nargs="?", default=None,
                         help="Target tool ID/name or search term")
@@ -410,27 +447,48 @@ def main():
         return
 
     if args.command == "help":
-        print(__doc__)
+        _safe_print(__doc__)
         return
 
     if args.command == "list":
-        list_tools(args.target)
+        as_json = args.as_json or ("--json" in args.extra_args) or (args.target == "--json")
+        cat_filter = None if args.target == "--json" else args.target
+        list_tools(cat_filter, as_json=as_json)
     elif args.command == "search":
         if not args.target:
-            print("[!] Please provide a search term: python arsenal.py search <keyword>")
+            _safe_print("[!] Please provide a search term: python arsenal.py search <keyword>")
             return
-        search_tools(args.target)
+        as_json = args.as_json or ("--json" in args.extra_args)
+        search_tools(args.target, as_json=as_json)
     elif args.command == "run":
         if not args.target:
-            print("[!] Please specify a tool: python arsenal.py run <tool_id_or_name> [args...]")
-            return
+            _safe_print("[!] Please specify a tool: python arsenal.py run <tool_id_or_name> [args...]")
+            sys.exit(1)
         tool = find_tool(args.target)
         if not tool:
-            print(f"[!] Tool '{args.target}' not found in registry. Use 'python arsenal.py list' to view available tools.")
+            _safe_print(f"[!] Tool '{args.target}' not found in registry. Use 'python arsenal.py list' to view available tools.")
             sys.exit(1)
-        execute_tool(tool, args.extra_args or ["--help"])
+        sys.exit(execute_tool(tool, args.extra_args or ["--help"]))
+    elif args.command == "info":
+        if not args.target:
+            _safe_print("[!] Please specify a tool: python arsenal.py info <tool_id_or_name>")
+            sys.exit(1)
+        tool = find_tool(args.target)
+        if not tool:
+            _safe_print(f"[!] Tool '{args.target}' not found in registry.")
+            sys.exit(1)
+        full_path = BASE_DIR / tool["file"]
+        payload = {**tool, "exists": full_path.is_file(), "abs_path": str(full_path)}
+        as_json = args.as_json or ("--json" in args.extra_args)
+        if as_json:
+            _safe_print(json.dumps(payload, indent=2))
+        else:
+            _safe_print(f"\n[{payload['id']}] {payload['name']} ({payload['category']})")
+            _safe_print(f"  File:        {payload['file']} (exists={payload['exists']})")
+            _safe_print(f"  Description: {payload['description']}")
+            _safe_print(f"  Keywords:    {', '.join(payload.get('keywords', []))}\n")
     elif args.command == "test-all":
-        test_suite_health()
+        sys.exit(test_suite_health())
 
 
 if __name__ == "__main__":

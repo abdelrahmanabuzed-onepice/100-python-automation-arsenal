@@ -28,12 +28,15 @@ ENV_VAR_PATTERNS = [
 
 # Regex patterns for accidental hardcoded secret leaks
 LEAK_SIGNATURES = [
-    ("AWS Access Key", re.compile(r'\b(AKIA[0-9A-Z]{16})\b')),
-    ("OpenAI API Key", re.compile(r'\b(sk-[a-zA-Z0-9]{32,64})\b')),
-    ("GitHub Personal Access Token", re.compile(r'\b(ghp_[a-zA-Z0-9]{36})\b')),
-    ("Generic High-Entropy Secret", re.compile(r'(?i)(?:api[_-]?key|secret|password|auth_token)\s*[:=]\s*[\'"]([a-zA-Z0-9_\-\.]{20,})[\'"]')),
-    ("Private Key Header", re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'))
+    ("AWS Access Key", re.compile(r"\b(AKIA[0-9A-Z]{16})\b")),
+    ("Google AI / API Key", re.compile(r"\b(AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,})\b")),
+    ("OpenAI / Groq / NVIDIA Key", re.compile(r"\b((?:sk-|gsk_|nvapi-)[a-zA-Z0-9_-]{20,})\b")),
+    ("HuggingFace / GitHub Token", re.compile(r"\b((?:ghp_|github_pat_|hf_)[a-zA-Z0-9_]{20,})\b")),
+    ("Generic High-Entropy Secret", re.compile(r"(?i)(?:api[_-]?key|secret|password|auth_token)\s*[:=]\s*['\"]([a-zA-Z0-9_\-\.]{20,})['\"]")),
+    ("Private Key Header", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 ]
+
+BINARY_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".zip", ".exe", ".dll", ".db", ".sqlite", ".pyc"})
 
 IGNORED_DIRS = {".git", ".svn", "node_modules", "venv", ".venv", "__pycache__", "build", "dist"}
 
@@ -70,22 +73,22 @@ def audit_for_secret_leaks(repo_path: str) -> List[Dict[str, Any]]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
         for fname in filenames:
-            if fname in ('.gitignore', 'requirements.txt'):
+            if fname in (".gitignore", "requirements.txt") or Path(fname).suffix.lower() in BINARY_EXTS:
                 continue
             fp = Path(dirpath) / fname
             try:
-                with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                     for line_no, line in enumerate(f, 1):
                         for label, pat in LEAK_SIGNATURES:
                             m = pat.search(line)
                             if m:
                                 matched_str = m.group(1) if m.groups() else m.group(0)
-                                redacted = matched_str[:4] + "*" * (len(matched_str) - 8) + matched_str[-4:] if len(matched_str) > 10 else "***"
+                                redacted = f"{matched_str[:4]}***[len={len(matched_str)}]" if len(matched_str) > 8 else "[REDACTED]"
                                 findings.append({
                                     "file": str(fp.relative_to(root)),
                                     "line": line_no,
                                     "type": label,
-                                    "preview": redacted
+                                    "preview": redacted,
                                 })
             except Exception:
                 continue

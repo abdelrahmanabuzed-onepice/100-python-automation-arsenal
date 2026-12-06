@@ -57,12 +57,14 @@ def validate_schema(data: Any, schema: Dict[str, Any], path: str = "root") -> Li
                 val = data[k]
                 if expected_type == "string" and not isinstance(val, str):
                     errors.append(f"Type mismatch at '{path}.{k}': expected string, got {type(val).__name__}")
-                elif expected_type == "number" and not isinstance(val, (int, float)):
+                elif expected_type == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
                     errors.append(f"Type mismatch at '{path}.{k}': expected number, got {type(val).__name__}")
                 elif expected_type == "boolean" and not isinstance(val, bool):
                     errors.append(f"Type mismatch at '{path}.{k}': expected boolean, got {type(val).__name__}")
                 elif expected_type == "array" and not isinstance(val, list):
                     errors.append(f"Type mismatch at '{path}.{k}': expected array, got {type(val).__name__}")
+                elif expected_type == "object" and not isinstance(val, dict):
+                    errors.append(f"Type mismatch at '{path}.{k}': expected object, got {type(val).__name__}")
                 elif isinstance(expected_type, dict) and isinstance(val, dict):
                     errors.extend(validate_schema(val, expected_type, path=f"{path}.{k}"))
 
