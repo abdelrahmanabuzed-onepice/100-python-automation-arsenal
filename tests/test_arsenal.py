@@ -890,4 +890,176 @@ def test_seo_duplicate_canonical_dns_rebinding_and_port_scanner_privacy(monkeypa
     assert "Basic docs" in p_once
 
 
+def test_seo_bounded_redirects_http_monitor_crlf_cors_and_full_redaction(monkeypatch):
+    import importlib.util
+    import socket
+    import threading
+    from types import SimpleNamespace
 
+    seo_spec = importlib.util.spec_from_file_location("meta_seo_auditor_v4", ROOT / "06_web_scraping_leads" / "meta_seo_auditor.py")
+    seo_mod = importlib.util.module_from_spec(seo_spec)
+    seo_spec.loader.exec_module(seo_mod)
+
+    seo_raw = (
+        "Token bucket ok; Basic docs ready; bind=0.0.0.0:8080; home=/home/abdelrahman/bin; "
+        "--password=\"qSec!\" {\"client_secret\": \"sec_12345\", \"Proxy-Authorization\": \"Basic dXNlcjpwYXNz\"} "
+        "x-goog-api-key: raw_goog_1 ci=ghs_serviceToken1234 hf=hf_abcdef123456"
+    )
+    seo_once = seo_mod._redact_sensitive(seo_raw)
+    assert seo_mod._redact_sensitive(seo_once) == seo_once
+    assert "Token bucket ok" in seo_once and "Basic docs ready" in seo_once and "bind=0.0.0.0:8080" in seo_once
+    assert "/home/[REDACTED-USER]/bin" in seo_once and "abdelrahman" not in seo_once
+    for leaked in ("qSec!", "sec_12345", "dXNlcjpwYXNz", "raw_goog_1", "ghs_serviceToken1234", "hf_abcdef123456"):
+        assert leaked not in seo_once
+
+    monkeypatch.setattr(seo_mod.socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 443))])
+    if seo_mod.requests is not None:
+        good_dest_html = """<html lang="en"><head>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Redirected Safe Landing Page Audit Title</title>
+          <meta name="description" content="Comprehensive security and SEO audit landing destination verified safely after bounded redirect.">
+          <link rel="canonical" href="https://example.org/final">
+          <meta property="og:title" content="Final">
+          <meta property="og:image" content="https://example.org/img.png">
+        </head><body><h1>Final</h1></body></html>"""
+
+        def fake_get(req_url, **kwargs):
+            if req_url.endswith("/start"):
+                return SimpleNamespace(status_code=302, headers={"Location": "/final"}, text="")
+            return SimpleNamespace(status_code=200, headers={}, text=good_dest_html)
+
+        monkeypatch.setattr(seo_mod.requests, "get", fake_get)
+        followed = seo_mod.audit_url_seo("https://example.org/start")
+        assert followed["score"] == 100
+        assert followed["url"] == "https://example.org/final"
+
+        monkeypatch.setattr(seo_mod.requests, "get", lambda *a, **kw: SimpleNamespace(status_code=302, headers={"Location": "https://example.org/loop"}, text=""))
+        looped = seo_mod.audit_url_seo("https://example.org/loop", max_redirects=2)
+        assert looped["score"] == 0
+        assert "redirect hops" in looped["warnings"][0].lower()
+
+    monkeypatch.undo()
+    http_spec = importlib.util.spec_from_file_location("http_latency_monitor_v4", ROOT / "03_network_protocols" / "http_latency_monitor.py")
+    http_mod = importlib.util.module_from_spec(http_spec)
+    http_spec.loader.exec_module(http_mod)
+
+    h_raw = "Token bucket ok; Basic docs; v6=[2001:db8::1]; Bearer ghs_serviceToken1234; C:/Users/abdelrahman/h.log; /home/abdelrahman/k"
+    h_once = http_mod._redact_sensitive(h_raw)
+    assert http_mod._redact_sensitive(h_once) == h_once
+    assert "Token bucket ok" in h_once and "Basic docs" in h_once
+    assert "2001:db8::1" not in h_once and "ghs_serviceToken1234" not in h_once
+    assert "C:/Users/[REDACTED-USER]/h.log" in h_once
+    assert "/home/[REDACTED-USER]/k" in h_once
+
+    bad_crlf = http_mod.profile_http_endpoint("http://127.0.0.1/ok%0d%0aSet-Cookie:a=1")
+    assert "control characters" in bad_crlf["error"]
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _serve_cors():
+        conn, _ = srv.accept()
+        with conn:
+            _ = conn.recv(1024)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Access-Control-Allow-Origin: *\r\n"
+                b"Access-Control-Allow-Credentials: true\r\n"
+                b"Server: nginx/203.0.113.44\r\n"
+                b"Connection: close\r\n\r\nok"
+            )
+
+    t = threading.Thread(target=_serve_cors, daemon=True)
+    t.start()
+    try:
+        res = http_mod.profile_http_endpoint(f"http://127.0.0.1:{port}/cors", timeout=2.0)
+        assert res["status_code"] == 200
+        assert res["security_headers"]["cors_wildcard_credentials"] is True
+        assert "203.0.113.44" not in res["security_headers"]["server"]
+    finally:
+        srv.close()
+        t.join(timeout=1.0)
+
+
+def test_arsenal_port_http_ssrf_guards_pdf_uri_stripping_and_seo_reserved_hosts(tmp_path):
+    import importlib.util
+    import pytest
+
+    pypdf = pytest.importorskip("pypdf")
+
+    # 1. port_vulnerability_scanner blocks metadata/unspecified/%0d targets & redacts /home/ + short keys
+    port_spec = importlib.util.spec_from_file_location("port_scanner_v4", ROOT / "02_cybersecurity_recon" / "port_vulnerability_scanner.py")
+    port_mod = importlib.util.module_from_spec(port_spec)
+    port_spec.loader.exec_module(port_mod)
+
+    for bad_tgt in ("169.254.169.254", "metadata.google.internal", "100.100.100.200", "host.onion", "host%0d%0a", "0.0.0.0", "::"):
+        blk = port_mod.run_port_scan(bad_tgt, [80])
+        assert "error" in blk and ("Blocked" in blk["error"] or "forbidden" in blk["error"])
+
+    p_clean = port_mod.redact_public_ips("/home/abdelrahman/scan.log secret_key=s_99 sk-proj-short123456 0.0.0.0 198.51.100.4")
+    assert p_clean == port_mod.redact_public_ips(p_clean)
+    assert "/home/[REDACTED-USER]/scan.log" in p_clean
+    assert "0.0.0.0" in p_clean and "s_99" not in p_clean and "sk-proj-short123456" not in p_clean and "198.51.100.4" not in p_clean
+
+    # 2. http_latency_monitor blocks file:// scheme bypass, IMDS metadata, and detects CSP unsafe-inline
+    http_spec = importlib.util.spec_from_file_location("http_mon_v5", ROOT / "03_network_protocols" / "http_latency_monitor.py")
+    http_mod = importlib.util.module_from_spec(http_spec)
+    http_spec.loader.exec_module(http_mod)
+
+    for bad_url in ("file:///etc/passwd", "http://169.254.169.254/latest/", "http://metadata.google.internal/", "http://0.0.0.0:8080/"):
+        m = http_mod.profile_http_endpoint(bad_url)
+        assert m["error"] and ("Unsupported" in m["error"] or "Blocked" in m["error"])
+
+    csp_audit = http_mod.audit_response_headers(
+        "HTTP/1.1 200 OK\r\nContent-Security-Policy: script-src 'unsafe-inline'\r\nReferrer-Policy: unsafe-url\r\n\r\n"
+    )
+    assert csp_audit["csp_unsafe"] is True
+    assert csp_audit["referrer_unsafe"] is True
+
+    # 3. pdf_metadata_scrubber detects & strips percent-encoded javascript:/IMDS URIs and redacts /home/ paths
+    pdf_spec = importlib.util.spec_from_file_location("pdf_scrubber_v4", ROOT / "05_pdf_document_tools" / "pdf_metadata_scrubber.py")
+    pdf_mod = importlib.util.module_from_spec(pdf_spec)
+    pdf_spec.loader.exec_module(pdf_mod)
+
+    writer = pypdf.PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    writer.add_metadata({"/Creator": "/home/abdelrahman/doc.tex"})
+    enc_js = pypdf.generic.DictionaryObject({
+        pypdf.generic.NameObject("/Type"): pypdf.generic.NameObject("/Annot"),
+        pypdf.generic.NameObject("/A"): pypdf.generic.DictionaryObject({
+            pypdf.generic.NameObject("/S"): pypdf.generic.NameObject("/URI"),
+            pypdf.generic.NameObject("/URI"): pypdf.generic.TextStringObject("java%00script:%61lert(1)"),
+        }),
+    })
+    imds_uri = pypdf.generic.DictionaryObject({
+        pypdf.generic.NameObject("/Type"): pypdf.generic.NameObject("/Annot"),
+        pypdf.generic.NameObject("/A"): pypdf.generic.DictionaryObject({
+            pypdf.generic.NameObject("/S"): pypdf.generic.NameObject("/URI"),
+            pypdf.generic.NameObject("/URI"): pypdf.generic.TextStringObject("http://169.254.169.254/latest/"),
+        }),
+    })
+    page[pypdf.generic.NameObject("/Annots")] = pypdf.generic.ArrayObject([enc_js, imds_uri])
+
+    dirty_pdf = tmp_path / "dirty_triggers.pdf"
+    with open(dirty_pdf, "wb") as f:
+        writer.write(f)
+
+    aud = pdf_mod.audit_pdf_metadata(str(dirty_pdf))
+    assert {"/DangerousURI", "/MetadataURI"} <= set(aud["risk_flags"])
+    assert "/home/[REDACTED-USER]/doc.tex" in aud["metadata"]["Creator"]
+
+    clean_pdf = tmp_path / "clean_triggers.pdf"
+    assert pdf_mod.scrub_pdf_metadata(str(dirty_pdf), str(clean_pdf)) is True
+    post = pdf_mod.audit_pdf_metadata(str(clean_pdf))
+    assert "/DangerousURI" not in post["risk_flags"]
+    assert "/MetadataURI" not in post["risk_flags"]
+
+    # 4. meta_seo_auditor blocks .onion / .home.arpa / .localdomain SSRF targets
+    seo_spec = importlib.util.spec_from_file_location("meta_seo_v5", ROOT / "06_web_scraping_leads" / "meta_seo_auditor.py")
+    seo_mod = importlib.util.module_from_spec(seo_spec)
+    seo_spec.loader.exec_module(seo_mod)
+    assert seo_mod._is_internal_url("http://svc.onion/") is True
+    assert seo_mod._is_internal_url("http://box.home.arpa/") is True
+    assert seo_mod._is_internal_url("http://bad.localdomain/") is True

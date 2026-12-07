@@ -14,10 +14,12 @@ Keywords: pdf metadata, privacy scrubber, anonymize pdf, redact metadata, pdf pr
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+from urllib.parse import unquote
 
 try:
     from pypdf import PdfReader, PdfWriter
@@ -31,11 +33,60 @@ except ImportError:
         PdfWriter = None  # type: ignore
         DictionaryObject = None  # type: ignore
 
-_RISKY_ACTIONS = ("/JavaScript", "/JS", "/OpenAction", "/AA", "/Launch", "/RichMedia")
+_RISKY_ACTIONS = (
+    "/JavaScript",
+    "/JS",
+    "/OpenAction",
+    "/AA",
+    "/Launch",
+    "/RichMedia",
+    "/SubmitForm",
+    "/GoToR",
+    "/GoToE",
+    "/ImportData",
+    "/EmbeddedFiles",
+    "/XFA",
+)
+_DANGEROUS_URI_SCHEMES = (
+    "javascript:",
+    "vbscript:",
+    "data:",
+    "file:",
+    "ms-msdt:",
+    "ms-appinstaller:",
+    "search-ms:",
+    "smb:",
+    "cmd:",
+)
+_METADATA_URI_RE = re.compile(
+    r"(?i)(?:(?:::ffff:)?169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|fd00:ec2::254|metadata\.google\.internal|metadata\.goog|instance-data)"
+)
+_WIN_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n]+)",
+    re.IGNORECASE,
+)
+_LINUX_HOME_RE = re.compile(r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"'<>]+)")
+
+
+def _redact_pdf_paths(text: str) -> str:
+    if not text:
+        return text
+    cleaned = _WIN_PATH_RE.sub(r"\1[REDACTED-USER]", text)
+    return _LINUX_HOME_RE.sub(r"\1[REDACTED-USER]", cleaned)
+
+
+def _classify_uri_risk(raw_uri: str) -> Optional[str]:
+    decoded = unquote(raw_uri or "")
+    compact = re.sub(r"[\x00-\x20]+", "", decoded.strip()).lower()
+    if compact.startswith(_DANGEROUS_URI_SCHEMES):
+        return "/DangerousURI"
+    if _METADATA_URI_RE.search(compact):
+        return "/MetadataURI"
+    return None
 
 
 def _detect_risky_objects(reader: Any) -> List[str]:
-    """Read-only scan for active PDF scripting/auto-launch action keys."""
+    """Read-only scan for active PDF scripting/auto-launch/embedded action keys and dangerous URIs."""
     found: set[str] = set()
     try:
         root = reader.trailer.get("/Root")
@@ -50,6 +101,8 @@ def _detect_risky_objects(reader: Any) -> List[str]:
                 names = names.get_object()
             if isinstance(names, dict) and "/JavaScript" in names:
                 found.add("/JavaScript")
+            if isinstance(names, dict) and "/EmbeddedFiles" in names:
+                found.add("/EmbeddedFiles")
         for page in reader.pages:
             for key in ("/AA", "/JavaScript", "/JS"):
                 if key in page:
@@ -61,6 +114,8 @@ def _detect_risky_objects(reader: Any) -> List[str]:
                 for annot_ref in annots:
                     annot = annot_ref.get_object() if hasattr(annot_ref, "get_object") else annot_ref
                     if isinstance(annot, dict):
+                        if "/AA" in annot:
+                            found.add("/AA")
                         act = annot.get("/A")
                         if hasattr(act, "get_object"):
                             act = act.get_object()
@@ -68,6 +123,10 @@ def _detect_risky_objects(reader: Any) -> List[str]:
                             s = str(act.get("/S") or "")
                             if s in _RISKY_ACTIONS:
                                 found.add(s)
+                            if s == "/URI":
+                                uri_risk = _classify_uri_risk(str(act.get("/URI") or ""))
+                                if uri_risk:
+                                    found.add(uri_risk)
     except Exception:
         pass
     return sorted(found)
@@ -80,7 +139,7 @@ def audit_pdf_metadata(pdf_path: str) -> Dict[str, Any]:
 
     p = Path(pdf_path)
     if not p.exists():
-        raise FileNotFoundError(f"File not found: {pdf_path}")
+        raise FileNotFoundError(f"File not found: {_redact_pdf_paths(pdf_path)}")
 
     reader = PdfReader(str(p))
     raw_meta = reader.metadata or {}
@@ -89,7 +148,7 @@ def audit_pdf_metadata(pdf_path: str) -> Dict[str, Any]:
     for k, v in raw_meta.items():
         clean_key = str(k).lstrip("/")
         if v is not None and str(v) != "":
-            meta_dict[clean_key] = str(v)
+            meta_dict[clean_key] = _redact_pdf_paths(str(v))
 
     has_xmp = False
     try:
@@ -106,7 +165,7 @@ def audit_pdf_metadata(pdf_path: str) -> Dict[str, Any]:
     risk_flags = _detect_risky_objects(reader)
 
     return {
-        "file": str(p),
+        "file": _redact_pdf_paths(str(p)),
         "total_pages": len(reader.pages),
         "is_encrypted": reader.is_encrypted,
         "has_xmp_metadata": has_xmp,
@@ -116,20 +175,56 @@ def audit_pdf_metadata(pdf_path: str) -> Dict[str, Any]:
     }
 
 
+def _strip_page_active_triggers(page: Any) -> None:
+    """Remove page /AA and annotations carrying /JavaScript, /Launch, /SubmitForm, /GoToR, or dangerous URIs."""
+    try:
+        if "/AA" in page:
+            del page["/AA"]
+        annots = page.get("/Annots")
+        if not isinstance(annots, list):
+            return
+        from pypdf.generic import ArrayObject, NameObject
+        kept = []
+        for ref in annots:
+            try:
+                obj = ref.get_object() if hasattr(ref, "get_object") else ref
+                if isinstance(obj, dict) and "/AA" in obj:
+                    del obj["/AA"]
+                act = obj.get("/A") if isinstance(obj, dict) else None
+                if hasattr(act, "get_object"):
+                    act = act.get_object()
+                if isinstance(act, dict):
+                    s = str(act.get("/S") or "")
+                    if s in _RISKY_ACTIONS:
+                        continue
+                    if s == "/URI" and _classify_uri_risk(str(act.get("/URI") or "")) is not None:
+                        continue
+                kept.append(ref)
+            except Exception:
+                continue
+        if kept:
+            page[NameObject("/Annots")] = ArrayObject(kept)
+        elif "/Annots" in page:
+            del page["/Annots"]
+    except Exception:
+        pass
+
+
 def scrub_pdf_metadata(input_path: str, output_path: str) -> bool:
-    """Read PDF, neutralize Info & XMP metadata, and write safely via atomic temp replacement."""
+    """Read PDF, neutralize Info, XMP metadata, and active triggers atomically."""
     if not PdfWriter or not PdfReader:
         raise ImportError("pypdf is required to write sanitized PDF.")
 
     inp = Path(input_path)
     if not inp.exists():
-        raise FileNotFoundError(f"Input file not found: {input_path}")
+        raise FileNotFoundError(f"Input file not found: {_redact_pdf_paths(input_path)}")
 
     reader = PdfReader(str(inp))
     writer = PdfWriter()
 
     for page in reader.pages:
-        writer.add_page(page)
+        added_page = writer.add_page(page)
+        _strip_page_active_triggers(added_page)
 
     # Clear Document Info dictionary and remove any XMP /Metadata stream on catalog
     if DictionaryObject is not None:

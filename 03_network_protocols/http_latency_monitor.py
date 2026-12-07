@@ -39,14 +39,78 @@ _PRIVATE_NETS = (
     ipaddress.ip_network("fe80::/10"),
 )
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@")
+_BRACKETED_IPV6_RE = re.compile(r"\[([0-9A-Fa-f:.]{2,45})\]")
+_BARE_IPV6_RE = re.compile(r"(?<![A-Za-z0-9:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f:.]{0,15})(?![A-Za-z0-9:.])")
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]{0,15}://)([^/\s@]+@)")
+_BEARER_RE = re.compile(
+    r"(?i)("
+    r"\b(?:Proxy-)?Authorization[\"']?\s*:\s*[\"']?(?:(?:Bearer|Basic|Token)\s+)?"
+    r"|\b(?:X-Goog-Api-Key|X-Api-Key|Api-Key)[\"']?\s*:\s*[\"']?"
+    r"|\bBearer\s+"
+    r"|\b(?:Basic|Token)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_\-~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r")(?!\[REDACTED\b|(?:Bearer|Basic|Token)\s+\[REDACTED\b)([^\s,;'\"]+)"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)((?:--|\b)(?:password|passwd|pwd|secret|secret[_-]?key|client[_-]?secret|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|refresh[_-]?token|x-goog-api-key|token)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s,;'\"]+)"
+)
+_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|"
+    r"pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
+    r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{12,}|hf_[A-Za-z0-9_-]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
+)
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n]+)",
+    re.IGNORECASE,
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
+)
+_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
+_ALIBABA_IMDS_IP = ipaddress.IPv4Address("100.100.100.200")
+_EC2_IPV6_IMDS = ipaddress.IPv6Address("fd00:ec2::254")
+
+
+def _is_blocked_imds_or_unspecified(host_or_ip: str) -> bool:
+    clean = (host_or_ip or "").strip().strip("[]").split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_unspecified or addr.is_link_local or addr == _ALIBABA_IMDS_IP or addr == _EC2_IPV6_IMDS
+
+
+def _is_local_ip(addr: Any) -> bool:
+    if addr.is_unspecified:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return any(addr.ipv4_mapped in net for net in _PRIVATE_NETS if net.version == 4)
+        return any(addr in net for net in _PRIVATE_NETS if net.version == 6)
+    return any(addr in net for net in _PRIVATE_NETS if net.version == 4)
 
 
 def _redact_sensitive(text: str) -> str:
-    """Scrub URL userinfo credentials and non-private IPv4 tokens ([REDACTED-IP])."""
+    """Scrub URL credentials, tokens, paths, and public IPv4/IPv6 addresses ([REDACTED-IP])."""
     if not text:
         return text
     cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED-CREDENTIAL]@", text)
+    cleaned = _BEARER_RE.sub(r"\1[REDACTED-CREDENTIAL]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-CREDENTIAL]", cleaned)
+    cleaned = _TOKEN_RE.sub("[REDACTED-CREDENTIAL]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+
+    def _sub_v6(match: re.Match[str]) -> str:
+        tok = match.group(1)
+        try:
+            addr = ipaddress.ip_address(tok)
+        except ValueError:
+            return match.group(0)
+        return match.group(0) if _is_local_ip(addr) else "[REDACTED-IP]"
 
     def _sub(match: re.Match[str]) -> str:
         tok = match.group(0)
@@ -54,10 +118,10 @@ def _redact_sensitive(text: str) -> str:
             addr = ipaddress.IPv4Address(tok)
         except ValueError:
             return tok
-        if any(addr in net for net in _PRIVATE_NETS if net.version == 4):
-            return tok
-        return "[REDACTED-IP]"
+        return tok if _is_local_ip(addr) else "[REDACTED-IP]"
 
+    cleaned = _BRACKETED_IPV6_RE.sub(_sub_v6, cleaned)
+    cleaned = _BARE_IPV6_RE.sub(_sub_v6, cleaned)
     return _IPV4_RE.sub(_sub, cleaned)
 
 
@@ -135,19 +199,61 @@ def audit_response_headers(raw_header_block: str) -> Dict[str, Any]:
 
     present = [h for h in _CORE_SEC_HEADERS if h in present_map]
     missing = [h for h in _CORE_SEC_HEADERS if h not in present_map]
+    csp_val = present_map.get("content-security-policy", "").lower()
+    ref_val = present_map.get("referrer-policy", "").strip().lower()
+    cors_wildcard_credentials = (
+        present_map.get("access-control-allow-origin", "").strip() == "*"
+        and present_map.get("access-control-allow-credentials", "").strip().lower() == "true"
+    )
     return {
         "present": present,
         "missing": missing,
         "score": round((len(present) / len(_CORE_SEC_HEADERS)) * 100),
         "server": present_map.get("server", ""),
+        "cors_wildcard_credentials": cors_wildcard_credentials,
+        "csp_unsafe": ("'unsafe-inline'" in csp_val or "'unsafe-eval'" in csp_val) if csp_val else False,
+        "referrer_unsafe": ref_val == "unsafe-url",
     }
 
 
 def profile_http_endpoint(url: str, timeout: float = 6.0) -> Dict[str, Any]:
     """Profile latency milestones, SSL status, and security headers for an HTTP/HTTPS endpoint."""
     raw_url = (url or "").strip()
-    if raw_url and not raw_url.startswith(("http://", "https://")):
-        raw_url = "https://" + raw_url
+    low_raw = raw_url.lower()
+    if any(ch in raw_url for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
+        return {
+            "url": _redact_sensitive(_strip_crlf(raw_url)),
+            "hostname": "",
+            "status_code": 0,
+            "dns_ms": 0.0,
+            "tcp_ms": 0.0,
+            "tls_ms": 0.0,
+            "ttfb_ms": 0.0,
+            "total_ms": 0.0,
+            "ssl": None,
+            "security_headers": None,
+            "error": "URL contains forbidden CR/LF/NUL control characters.",
+        }
+
+    if raw_url:
+        if "://" in raw_url:
+            scheme_prefix = raw_url.split("://", 1)[0].strip().lower()
+            if scheme_prefix not in ("http", "https"):
+                return {
+                    "url": _redact_sensitive(_strip_crlf(raw_url)),
+                    "hostname": "",
+                    "status_code": 0,
+                    "dns_ms": 0.0,
+                    "tcp_ms": 0.0,
+                    "tls_ms": 0.0,
+                    "ttfb_ms": 0.0,
+                    "total_ms": 0.0,
+                    "ssl": None,
+                    "security_headers": None,
+                    "error": f"Unsupported URL scheme {scheme_prefix!r}; only http/https allowed.",
+                }
+        else:
+            raw_url = "https://" + raw_url
 
     parsed = urlparse(raw_url)
     hostname = _strip_crlf(parsed.hostname or "")
@@ -171,6 +277,10 @@ def profile_http_endpoint(url: str, timeout: float = 6.0) -> Dict[str, Any]:
     if not hostname:
         metrics["error"] = "Invalid URL: missing hostname"
         return metrics
+    host_low = hostname.strip("[]").rstrip(".").lower()
+    if host_low in _BLOCKED_METADATA_HOSTS or host_low.endswith((".internal", ".onion")) or _is_blocked_imds_or_unspecified(host_low):
+        metrics["error"] = f"Blocked cloud metadata, restricted, or unspecified target: {_redact_sensitive(hostname)}"
+        return metrics
 
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
@@ -182,10 +292,14 @@ def profile_http_endpoint(url: str, timeout: float = 6.0) -> Dict[str, Any]:
     if parsed.query:
         path += f"?{_strip_crlf(parsed.query)}"
 
-    # 1. DNS Timing
+    # 1. DNS Timing (dual-stack IPv4 & IPv6 support)
     t0 = time.perf_counter()
     try:
-        ip = socket.gethostbyname(hostname)
+        addr_infos = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        family, socktype, proto, _canon, sockaddr = addr_infos[0]
+        if _is_blocked_imds_or_unspecified(str(sockaddr[0])):
+            metrics["error"] = f"Resolved IP '{_redact_sensitive(str(sockaddr[0]))}' blocked by cloud metadata/unspecified guard."
+            return metrics
         t_dns = time.perf_counter()
         metrics["dns_ms"] = round((t_dns - t0) * 1000, 2)
     except Exception as e:
@@ -193,11 +307,11 @@ def profile_http_endpoint(url: str, timeout: float = 6.0) -> Dict[str, Any]:
         return metrics
 
     # 2. TCP Timing
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock = socket.socket(family, socktype, proto)
     sock.settimeout(safe_timeout)
     t_start_tcp = time.perf_counter()
     try:
-        sock.connect((ip, port))
+        sock.connect(sockaddr)
         t_connected = time.perf_counter()
         metrics["tcp_ms"] = round((t_connected - t_start_tcp) * 1000, 2)
     except Exception as e:
@@ -223,7 +337,8 @@ def profile_http_endpoint(url: str, timeout: float = 6.0) -> Dict[str, Any]:
 
     # 4. Request / TTFB / Response Headers
     default_port = 443 if scheme == "https" else 80
-    host_header = hostname if port == default_port else f"{hostname}:{port}"
+    host_hdr = f"[{hostname}]" if ":" in hostname else hostname
+    host_header = host_hdr if port == default_port else f"{host_hdr}:{port}"
     t_start_req = time.perf_counter()
     req = (
         f"GET {path} HTTP/1.1\r\n"

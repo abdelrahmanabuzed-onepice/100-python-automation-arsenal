@@ -20,7 +20,7 @@ import socket
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 try:
     import requests
@@ -48,20 +48,24 @@ _BARE_IPV6_RE = re.compile(r"(?<![A-Za-z0-9:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-
 _URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
 _BEARER_RE = re.compile(
     r"(?i)("
-    r"\b(?:Proxy-)?Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?"
-    r"|\b(?:X-Api-Key|Api-Key)\s*:\s*"
-    r"|\b(?:Bearer|Token)\s+"
-    r")(?!\[REDACTED\b|(?:Bearer|Basic|Token)\s+\[REDACTED\b)[A-Za-z0-9._\-~+/=]+"
+    r"\b(?:Proxy-)?Authorization[\"']?\s*:\s*[\"']?(?:(?:Bearer|Basic|Token)\s+)?"
+    r"|\b(?:X-Goog-Api-Key|X-Api-Key|Api-Key)[\"']?\s*:\s*[\"']?"
+    r"|\bBearer\s+"
+    r"|\b(?:Basic|Token)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_\-~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r")(?!\[REDACTED\b|(?:Bearer|Basic|Token)\s+\[REDACTED\b)([^\s,;'\"]+)"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)(\b(?:password|passwd|pwd|secret|client_secret|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|x-goog-api-key)\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s,;'\"]+)"
+    r"(?i)((?:--|\b)(?:password|passwd|pwd|secret|secret[_-]?key|client[_-]?secret|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|refresh[_-]?token|x-goog-api-key|token)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s,;'\"]+)"
 )
 _TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|"
-    r"pplx-[A-Za-z0-9_-]{16,}|nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
-    r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{16,}|hf_[A-Za-z0-9]{12,}|"
-    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|"
+    r"pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
+    r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{12,}|hf_[A-Za-z0-9_-]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
     r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
 )
 _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n]+)",
@@ -90,7 +94,7 @@ def _is_internal_url(url: str) -> bool:
     if parsed.scheme.lower() not in ("http", "https"):
         return True
     host = (parsed.hostname or "").strip(".").lower()
-    if not host or host == "localhost" or host in _CLOUD_METADATA_HOSTS or host.endswith((".local", ".internal", ".localhost")):
+    if not host or host == "localhost" or host in _CLOUD_METADATA_HOSTS or host.endswith((".local", ".internal", ".localhost", ".localdomain", ".onion", ".home.arpa", ".lan", ".arpa")):
         return True
     try:
         addr = ipaddress.ip_address(host.strip("[]"))
@@ -145,6 +149,7 @@ def _redact_sensitive(text: str) -> str:
     cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-CREDENTIAL]", cleaned)
     cleaned = _TOKEN_RE.sub("[REDACTED-CREDENTIAL]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
 
     def _sub_v6(match: re.Match[str]) -> str:
         tok = match.group(1)
@@ -152,7 +157,7 @@ def _redact_sensitive(text: str) -> str:
             addr = ipaddress.ip_address(tok)
         except ValueError:
             return match.group(0)
-        return match.group(0) if _is_local_ip(addr) else "[REDACTED-IP]"
+        return match.group(0) if (addr.is_unspecified or _is_local_ip(addr)) else "[REDACTED-IP]"
 
     def _sub(match: re.Match[str]) -> str:
         tok = match.group(0)
@@ -160,7 +165,7 @@ def _redact_sensitive(text: str) -> str:
             addr = ipaddress.IPv4Address(tok)
         except ValueError:
             return tok
-        return tok if _is_local_ip(addr) else "[REDACTED-IP]"
+        return tok if (addr.is_unspecified or _is_local_ip(addr)) else "[REDACTED-IP]"
 
     cleaned = _BRACKETED_IPV6_RE.sub(_sub_v6, cleaned)
     cleaned = _BARE_IPV6_RE.sub(_sub_v6, cleaned)
@@ -348,8 +353,8 @@ def audit_html_seo(html: str, source_label: str = "local.html", status_code: int
     return report
 
 
-def audit_url_seo(url: str, timeout: float = 8.0) -> Dict[str, Any]:
-    """Fetch a live HTTP/HTTPS URL and perform on-page SEO & hygiene analysis."""
+def audit_url_seo(url: str, timeout: float = 8.0, max_redirects: int = 3) -> Dict[str, Any]:
+    """Fetch a live HTTP/HTTPS URL safely (hop-by-hop SSRF validation) and audit SEO & hygiene."""
     if not requests or not BeautifulSoup:
         raise ImportError("requests and beautifulsoup4 are required for SEO auditor.")
 
@@ -366,21 +371,34 @@ def audit_url_seo(url: str, timeout: float = 8.0) -> Dict[str, Any]:
         "User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
     }
 
+    current_url = url
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout, verify=True, allow_redirects=False)
-        if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
-            loc = resp.headers["Location"]
-            if _is_internal_url(loc):
-                res = audit_html_seo("", source_label=url, status_code=0)
-                res["warnings"] = ["Blocked redirect toward internal/private URL target (SSRF protection)."]
-                res["score"] = 0
-                return res
-        if resp.status_code != 200:
-            res = audit_html_seo("", source_label=url, status_code=resp.status_code)
-            res["warnings"] = [f"HTTP status is {resp.status_code} instead of 200 OK"]
+        resp = None
+        for _hop in range(max(0, max_redirects) + 1):
+            resp = requests.get(current_url, headers=headers, timeout=timeout, verify=True, allow_redirects=False)
+            if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
+                next_url = urljoin(current_url, str(resp.headers["Location"]).strip())
+                if _is_internal_url(next_url):
+                    res = audit_html_seo("", source_label=current_url, status_code=0)
+                    res["warnings"] = ["Blocked redirect toward internal/private URL target (SSRF protection)."]
+                    res["score"] = 0
+                    return res
+                current_url = next_url
+                continue
+            break
+        else:
+            res = audit_html_seo("", source_label=current_url, status_code=0)
+            res["warnings"] = ["Exceeded maximum redirect hops (SSRF/loop protection)."]
+            res["score"] = 0
+            return res
+
+        if resp is None or resp.status_code != 200:
+            code = resp.status_code if resp is not None else 0
+            res = audit_html_seo("", source_label=current_url, status_code=code)
+            res["warnings"] = [f"HTTP status is {code} instead of 200 OK"]
             res["score"] = 70
             return res
-        return audit_html_seo(resp.text, source_label=url, status_code=resp.status_code)
+        return audit_html_seo(resp.text, source_label=current_url, status_code=resp.status_code)
     except Exception as e:
         res = audit_html_seo("", source_label=url, status_code=0)
         res["warnings"] = [_redact_sensitive(f"Audit failure: {e}")]
