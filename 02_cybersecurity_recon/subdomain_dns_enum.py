@@ -34,6 +34,7 @@ DEFAULT_WORDLIST = [
 ]
 
 _PRIVATE_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
@@ -43,15 +44,19 @@ _PRIVATE_NETS = (
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
 )
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IPV4_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
 _IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:.])")
 _THREAD_LOCAL = threading.local()
 
 
 def _is_private_ip(token: str) -> bool:
     try:
-        addr = ipaddress.ip_address(token)
+        addr = ipaddress.ip_address(token.strip("[]").split("%", 1)[0])
     except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if str(addr) in ("0.0.0.0", "::"):
         return True
     return any(addr in net for net in _PRIVATE_NETS if net.version == addr.version)
 
@@ -98,8 +103,11 @@ def classify_takeover_cname_hint(cname_target: str, resolved_ips: List[str]) -> 
 def normalize_domain(raw: str) -> str:
     """Normalize a domain or URL down to lowercase clean domain name safely."""
     raw_val = raw or ""
-    if any(ch in raw_val for ch in ("\r", "\n", "\x00")):
-        raise ValueError("Domain contains forbidden control characters (CRLF/NUL)")
+    low_val = raw_val.lower()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_val) or any(
+        tok in low_val for tok in ("%00", "%09", "%0a", "%0d")
+    ):
+        raise ValueError("Domain contains forbidden control characters (CRLF/NUL/TAB)")
     cleaned = raw_val.strip().lower()
     if cleaned.startswith("http://"):
         cleaned = cleaned[7:]
@@ -198,6 +206,8 @@ def run_enumeration(
     if not clean_domain:
         raise ValueError("Domain cannot be empty")
 
+    if isinstance(threads, bool):
+        raise ValueError("threads must be a positive integer.")
     safe_threads = max(1, min(int(threads), 64))
     dns_records = query_root_dns_records(clean_domain)
     wildcard_ips = detect_wildcard_ips(clean_domain) if check_wildcard else set()

@@ -11,6 +11,7 @@ Keywords: env generator, secret leak scanner, api key auditor, devops config, se
 """
 
 import os
+import stat
 import sys
 import re
 import secrets
@@ -29,12 +30,30 @@ ENV_VAR_PATTERNS = [
 # Regex patterns for accidental hardcoded secret leaks
 LEAK_SIGNATURES = [
     ("AWS Access Key", re.compile(r"\b(AKIA[0-9A-Z]{16})\b")),
-    ("Google AI / API Key", re.compile(r"\b(AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,})\b")),
-    ("OpenAI / Groq / NVIDIA Key", re.compile(r"\b((?:sk-|gsk_|nvapi-)[a-zA-Z0-9_-]{20,})\b")),
-    ("HuggingFace / GitHub Token", re.compile(r"\b((?:ghp_|github_pat_|hf_)[a-zA-Z0-9_]{20,})\b")),
+    ("Google AI / API Key", re.compile(r"\b(AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z_-]{12,})\b")),
+    ("AI / API Key (OpenAI/Groq/Perplexity/NVIDIA/Cerebras)", re.compile(r"\b((?:sk-(?:ant-|proj-|live-|test-)?|gsk_|pplx-|nvapi-|csk-)[a-zA-Z0-9_-]{12,})\b")),
+    ("SendGrid API Key", re.compile(r"\b(SG\.(?:[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}))\b")),
+    ("HuggingFace / GitHub / Slack Token", re.compile(r"\b((?:gh[pousr]_|github_pat_|hf_)[a-zA-Z0-9_]{12,}|xox[baprs]-[a-zA-Z0-9-]{10,})\b")),
     ("Generic High-Entropy Secret", re.compile(r"(?i)(?:api[_-]?key|secret|password|auth_token)\s*[:=]\s*['\"]([a-zA-Z0-9_\-\.]{20,})['\"]")),
-    ("Private Key Header", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("Private Key Header", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
 ]
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path is a symbolic link or NTFS junction/symlink (ignoring benign cloud-sync tags)."""
+    if os.path.islink(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        tag = getattr(st, "st_reparse_tag", 0)
+        return tag in (0, 0xA0000003, 0xA000000C)
+    return False
 
 BINARY_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".zip", ".exe", ".dll", ".db", ".sqlite", ".pyc"})
 
@@ -45,13 +64,21 @@ def scan_for_env_variables(repo_path: str) -> Set[str]:
     """Scan code files for environment variables accessed."""
     root = Path(repo_path).resolve()
     discovered_vars = set()
+    if _is_reparse_or_symlink(root):
+        return discovered_vars
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dir_p = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in IGNORED_DIRS and not _is_reparse_or_symlink(dir_p / d)
+        ]
         for fname in filenames:
             ext = Path(fname).suffix.lower()
             if ext in ('.py', '.js', '.ts', '.jsx', '.tsx', '.go', '.rs', '.php', '.rb', '.env'):
-                fp = Path(dirpath) / fname
+                fp = dir_p / fname
+                if _is_reparse_or_symlink(fp):
+                    continue
                 try:
                     with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
                         content = f.read()
@@ -69,13 +96,21 @@ def audit_for_secret_leaks(repo_path: str) -> List[Dict[str, Any]]:
     """Scan files for exposed credentials and API keys."""
     root = Path(repo_path).resolve()
     findings = []
+    if _is_reparse_or_symlink(root):
+        return findings
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dir_p = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in IGNORED_DIRS and not _is_reparse_or_symlink(dir_p / d)
+        ]
         for fname in filenames:
             if fname in (".gitignore", "requirements.txt") or Path(fname).suffix.lower() in BINARY_EXTS:
                 continue
-            fp = Path(dirpath) / fname
+            fp = dir_p / fname
+            if _is_reparse_or_symlink(fp):
+                continue
             try:
                 with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                     for line_no, line in enumerate(f, 1):

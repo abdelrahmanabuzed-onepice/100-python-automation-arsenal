@@ -408,6 +408,9 @@ def test_service_watchdog_circuit_breaker_and_validation(tmp_path, monkeypatch):
 
 def test_meta_seo_auditor_offline_html_jsonld_and_tabnabbing():
     import importlib.util
+    import pytest
+
+    pytest.importorskip("bs4")
 
     mod_path = ROOT / "06_web_scraping_leads" / "meta_seo_auditor.py"
     spec = importlib.util.spec_from_file_location("meta_seo_auditor", mod_path)
@@ -739,6 +742,9 @@ def test_lead_extractor_mailto_classification_and_ip_scrubbing():
 def test_meta_seo_auditor_ssrf_guard_jsonld_graph_heading_skips_and_redaction(monkeypatch):
     """Verify SSRF internal URL blocking, JSON-LD @graph extraction, heading jumps, and modern scrubbing."""
     import importlib.util
+    import pytest
+
+    pytest.importorskip("bs4")
 
     mod_path = ROOT / "06_web_scraping_leads" / "meta_seo_auditor.py"
     spec = importlib.util.spec_from_file_location("meta_seo_auditor_ext", mod_path)
@@ -833,6 +839,9 @@ def test_seo_duplicate_canonical_dns_rebinding_and_port_scanner_privacy(monkeypa
     import importlib.util
     import socket
     from types import SimpleNamespace
+    import pytest
+
+    pytest.importorskip("bs4")
 
     seo_spec = importlib.util.spec_from_file_location("meta_seo_auditor_v3", ROOT / "06_web_scraping_leads" / "meta_seo_auditor.py")
     seo_mod = importlib.util.module_from_spec(seo_spec)
@@ -1063,3 +1072,1306 @@ def test_arsenal_port_http_ssrf_guards_pdf_uri_stripping_and_seo_reserved_hosts(
     assert seo_mod._is_internal_url("http://svc.onion/") is True
     assert seo_mod._is_internal_url("http://box.home.arpa/") is True
     assert seo_mod._is_internal_url("http://bad.localdomain/") is True
+
+
+def test_cycle_244_ipv4_oid_boundaries_spf10_dmarc_sp_richmedia_and_csv_formula(tmp_path):
+    import importlib.util
+    import pytest
+    pytest.importorskip("bs4")
+    pypdf = pytest.importorskip("pypdf")
+    PdfWriter = pypdf.PdfWriter
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+    def _load(rel_path, name):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    seo_mod = _load("06_web_scraping_leads/meta_seo_auditor.py", "seo_c244")
+    port_mod = _load("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_c244")
+    sub_mod = _load("02_cybersecurity_recon/subdomain_dns_enum.py", "sub_c244")
+    http_mod = _load("03_network_protocols/http_latency_monitor.py", "http_c244")
+    smtp_mod = _load("03_network_protocols/smtp_deliverability_checker.py", "smtp_c244")
+    lead_mod = _load("06_web_scraping_leads/lead_contact_extractor.py", "lead_c244")
+    hash_mod = _load("08_file_storage_systems/hash_integrity_verifier.py", "hash_c244")
+    git_mod = _load("09_developer_productivity/git_repo_activity_analyzer.py", "git_c244")
+    pdf_mod = _load("05_pdf_document_tools/pdf_metadata_scrubber.py", "pdf_c244")
+
+    # 1. Dotted public IP filenames masked while 5-octet OIDs preserved across all 8 redactors
+    sample_ip = "host_203.0.113.5.log oid=1.2.3.4.5"
+    for fn in (
+        seo_mod._redact_sensitive,
+        port_mod.redact_public_ips,
+        sub_mod.redact_public_ips,
+        http_mod._redact_sensitive,
+        smtp_mod.redact_public_ips,
+        lead_mod._sanitize_text,
+        hash_mod._redact_public_ips,
+        git_mod._redact_public_ips,
+    ):
+        res = fn(sample_ip)
+        assert "203.0.113.5" not in res
+        assert "host_[REDACTED-IP].log" in res
+        assert "1.2.3.4.5" in res
+
+    # 2. --private-key / [secret=...] / semicolon Windows & Linux path boundaries
+    sec_sample = "--private-key pk123 [secret=sec9] /home/abdelrahman/a;b C:\\Users\\abdelrahman\\c;d"
+    for fn in (seo_mod._redact_sensitive, port_mod.redact_public_ips, http_mod._redact_sensitive):
+        cleaned = fn(sec_sample)
+        assert "pk123" not in cleaned and "sec9" not in cleaned and "abdelrahman" not in cleaned
+        assert "/home/[REDACTED-USER]/a;b" in cleaned
+        assert "[REDACTED-CREDENTIAL]" in cleaned or "[REDACTED-SECRET]" in cleaned
+
+    # 3. SMTP checker distinguishes v=spf10 (not SPF) & warns on DMARC sp=none override
+    def _mock_txt(name):
+        if name == "example.org":
+            return ["v=spf10 bogus", "v=spf1 ip4:203.0.113.5 -all"]
+        if name == "_dmarc.example.org":
+            return ["v=DMARC1; p=reject; sp=none; rua=mailto:dmarc@example.org"]
+        return []
+
+    orig_txt = smtp_mod.query_txt_record
+    smtp_mod.query_txt_record = _mock_txt
+    try:
+        spf_dmarc = smtp_mod.check_spf_dmarc("example.org")
+    finally:
+        smtp_mod.query_txt_record = orig_txt
+    assert spf_dmarc["spf_status"] == "strong"
+    assert spf_dmarc["spf_count"] == 1
+    assert not any("Multiple SPF" in w for w in spf_dmarc["spf_warnings"])
+    assert any("sp=none" in w for w in spf_dmarc["dmarc_warnings"])
+
+    # 4. Lead CSV sanitizer blocks whitespace/newline-prefixed spreadsheet formulas
+    assert lead_mod._csv_safe(" =SUM(1,2)") == "' =SUM(1,2)"
+    assert lead_mod._csv_safe("\n+201000") == "'\n+201000"
+
+    # 5. PDF scrubber catches /Subtype /RichMedia & chained /Next /JS triggers and strips them
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=400)
+    richmedia = DictionaryObject({
+        NameObject("/Type"): NameObject("/Annot"),
+        NameObject("/Subtype"): NameObject("/RichMedia"),
+    })
+    chained = DictionaryObject({
+        NameObject("/Type"): NameObject("/Annot"),
+        NameObject("/Subtype"): NameObject("/Link"),
+        NameObject("/A"): DictionaryObject({
+            NameObject("/S"): NameObject("/URI"),
+            NameObject("/URI"): TextStringObject("https://example.org"),
+            NameObject("/Next"): DictionaryObject({
+                NameObject("/S"): NameObject("/JavaScript"),
+                NameObject("/JS"): TextStringObject("app.alert(1)"),
+            }),
+        }),
+    })
+    page[NameObject("/Annots")] = ArrayObject([richmedia, chained])
+    dirty = tmp_path / "rich_c244.pdf"
+    with open(dirty, "wb") as f:
+        writer.write(f)
+    pre = pdf_mod.audit_pdf_metadata(str(dirty))
+    assert {"/RichMedia", "/JavaScript"} <= set(pre["risk_flags"])
+    clean = tmp_path / "clean_c244.pdf"
+    assert pdf_mod.scrub_pdf_metadata(str(dirty), str(clean)) is True
+    post = pdf_mod.audit_pdf_metadata(str(clean))
+    assert "/RichMedia" not in post["risk_flags"]
+    assert "/JavaScript" not in post["risk_flags"]
+
+
+def test_cycle_266_lead_scraper_ssrf_redirects_alt_ipv4_privacy_and_pdf_alt_imds(tmp_path):
+    """Verify Cycle #266 lead scraper hop-by-hop SSRF redirect defense, alt-IPv4 IMDS checks, JSON privacy bounds, and PDF hex/dword/octal IMDS stripping."""
+    import importlib.util
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import pytest
+    pytest.importorskip("bs4")
+    pypdf = pytest.importorskip("pypdf")
+    PdfWriter = pypdf.PdfWriter
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+    def _load_mod(rel: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "seo_c266")
+    lead_mod = _load_mod("06_web_scraping_leads/lead_contact_extractor.py", "lead_c266")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_c266")
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_c266")
+    pdf_mod = _load_mod("05_pdf_document_tools/pdf_metadata_scrubber.py", "pdf_c266")
+
+    # 1. Privacy brace/quote boundaries + 12-char AQ. + short dotted SG. tokens
+    raw_json = (
+        '{"Authorization": "Bearer secret_tok_99", "aq": "AQ.Abcdef123456", '
+        '"sg": "SG.PrefixToken123456.s4", "win": "C:\\Users\\abdelrahman", "nix": "/home/abdelrahman"}'
+    )
+    for fn in (seo_mod._redact_sensitive, http_mod._redact_sensitive, port_mod.redact_public_ips):
+        cleaned = fn(raw_json)
+        assert fn(cleaned) == cleaned
+        for leak in ("secret_tok_99", "AQ.Abcdef123456", "PrefixToken123456", ".s4", "abdelrahman"):
+            assert leak not in cleaned
+        assert '"/home/[REDACTED-USER]"' in cleaned
+
+    # 2. Offline hex/dword/octal IMDS, loopback, multicast & NaN timeout guards across SEO, Lead Scraper, HTTP & Port tools
+    for bad_host in ("0xa9fea9fe", "2852039166", "0251.0376.0251.0376", "0x00000000", "224.0.0.1"):
+        assert seo_mod._is_internal_url(f"http://{bad_host}/latest") is True
+        lead_block = lead_mod.scrape_page_leads(f"http://{bad_host}/latest")
+        assert "Blocked" in (lead_block.get("error") or "")
+        http_block = http_mod.profile_http_endpoint(f"http://{bad_host}/latest")
+        assert "Blocked" in (http_block.get("error") or "")
+        port_block = port_mod.run_port_scan(bad_host, [80])
+        assert "Blocked" in (port_block.get("error") or "")
+
+    assert "Blocked" in (lead_mod.scrape_page_leads("file:///etc/passwd").get("error") or "")
+    assert "positive finite" in (http_mod.profile_http_endpoint("https://example.com", timeout=float("nan")).get("error") or "")
+    assert "positive finite" in (port_mod.run_port_scan("127.0.0.1", [80], timeout=True).get("error") or "")  # type: ignore[arg-type]
+
+    # 3. Lead contact extractor blocks live 302 HTTP redirect toward cloud IMDS when allow_internal=True
+    class _RedirectIMDS(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _RedirectIMDS)
+    t = threading.Thread(target=srv.handle_request, daemon=True)
+    t.start()
+    try:
+        redir_res = lead_mod.scrape_page_leads(f"http://127.0.0.1:{srv.server_address[1]}/", allow_internal=True)
+        assert "Redirect Blocked" in (redir_res.get("error") or "")
+    finally:
+        srv.server_close()
+        t.join(timeout=2.0)
+
+    # 4. PDF metadata scrubber detects and removes hex/dword/octal IMDS /URI triggers
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=400)
+    page[NameObject("/Annots")] = ArrayObject([
+        DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Link"),
+            NameObject("/A"): DictionaryObject({
+                NameObject("/S"): NameObject("/URI"),
+                NameObject("/URI"): TextStringObject("http://0xa9fea9fe/latest/meta-data/"),
+            }),
+        })
+    ])
+    dirty = tmp_path / "alt_imds_c266.pdf"
+    with open(dirty, "wb") as f:
+        writer.write(f)
+    assert "/MetadataURI" in pdf_mod.audit_pdf_metadata(str(dirty))["risk_flags"]
+    clean = tmp_path / "alt_imds_clean_c266.pdf"
+    assert pdf_mod.scrub_pdf_metadata(str(dirty), str(clean)) is True
+    assert "/MetadataURI" not in pdf_mod.audit_pdf_metadata(str(clean))["risk_flags"]
+
+
+def test_cycle_282_seo_scheme_timeout_port_bounds_and_paren_sg_privacy():
+    """Verify Cycle #282 SEO scheme/timeout/whitespace SSRF blocks, port-scan bounds & bool guards, HTTP whitespace/suffix checks, and paren/SG. privacy."""
+    import importlib.util
+    import pytest
+
+    pytest.importorskip("bs4")
+
+    def _load_mod(rel: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "seo_c282")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_c282")
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_c282")
+
+    # 1. Parenthesis & short/10-char SG. privacy across all 3 auditors
+    sample = (
+        r"(token=parenSec) (C:\Users\abdelrahman) (/home/abdelrahman) "
+        "sg1=SG.abc1234567.xyz1234567890 sg2=SG.PrefixToken123456.s4 sg3=SG.Abcdef123456."
+    )
+    for fn in (seo_mod._redact_sensitive, http_mod._redact_sensitive, port_mod.redact_public_ips):
+        once = fn(sample)
+        assert "(token=[" in once and ")" in once.split("(token=")[1].split(" ")[0]
+        assert r"(C:\Users\[REDACTED-USER])" in once
+        assert "(/home/[REDACTED-USER])" in once
+        for leaked in ("parenSec", "abdelrahman", "abc1234567", "PrefixToken123456", "Abcdef123456"):
+            assert leaked not in once
+        assert fn(once) == once
+
+    # 2. SEO blocks non-HTTP schemes (file:///etc/passwd -> never coerced to https://file:///), NaN timeouts, and internal host whitespace
+    file_seo = seo_mod.audit_url_seo("file:///etc/passwd")
+    assert file_seo["score"] == 0
+    assert "Blocked" in file_seo["warnings"][0]
+
+    nan_seo = seo_mod.audit_url_seo("https://example.com", timeout=float("nan"))
+    assert nan_seo["score"] == 0
+    assert "positive finite" in nan_seo["warnings"][0]
+
+    assert seo_mod._is_internal_url("https://bad host.example/test") is True
+    assert seo_mod._is_internal_url("https://host.invalid/test") is True
+
+    # 3. Port scanner rejects whitespace, invalid/boolean/empty ports, and reserved suffixes
+    assert "whitespace" in (port_mod.run_port_scan("127.0.0.1 bad", [80]).get("error") or "")
+    assert "1..65535" in (port_mod.run_port_scan("127.0.0.1", [True]).get("error") or "")  # type: ignore[list-item]
+    assert "1..65535" in (port_mod.run_port_scan("127.0.0.1", [70000]).get("error") or "")
+    assert "1..65535" in (port_mod.run_port_scan("127.0.0.1", []).get("error") or "")
+    assert "Blocked" in (port_mod.run_port_scan("box.lan", [80]).get("error") or "")
+
+    # 4. HTTP monitor rejects internal host whitespace and .lan/.invalid suffixes
+    assert "whitespace" in (http_mod.profile_http_endpoint("https://bad host.example/").get("error") or "")
+    assert "Blocked" in (http_mod.profile_http_endpoint("https://box.invalid/").get("error") or "")
+
+
+
+
+def test_cycle_299_dmarc_pct0_env_vault_leaks_junction_http_tabs_and_bearer_parens(tmp_path, monkeypatch):
+    import importlib.util
+    import os
+    import subprocess
+    import pytest
+
+    pytest.importorskip("bs4")
+
+    def _load_mod(rel: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    smtp_mod = _load_mod("03_network_protocols/smtp_deliverability_checker.py", "smtp_c299")
+    vault_mod = _load_mod("09_developer_productivity/env_config_generator_vault.py", "vault_c299")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_c299")
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "seo_c299")
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_c299")
+
+    # 1. DMARC p=reject; pct=0 downgrades dmarc_status & probe_smtp_recipient rejects bool/NaN/%09
+    monkeypatch.setattr(
+        smtp_mod,
+        "query_txt_record",
+        lambda qname: (
+            ["v=spf1 -all"] if qname == "example.org"
+            else (["v=DMARC1; p=reject; pct=0; rua=mailto:d@example.org"] if qname == "_dmarc.example.org" else [])
+        ),
+    )
+    sec = smtp_mod.check_spf_dmarc("example.org")
+    assert sec["dmarc_status"] == "weak"
+    assert any("pct=0" in w for w in sec["dmarc_warnings"])
+
+    for bad_kw in ({"port": True}, {"port": 70000}, {"timeout": True}, {"timeout": float("nan")}):
+        with pytest.raises(ValueError):
+            smtp_mod.probe_smtp_recipient("127.0.0.1", "a@example.com", **bad_kw)
+    with pytest.raises(ValueError):
+        smtp_mod.probe_smtp_recipient("127.0.0.1%09", "a@example.com")
+
+    # 2. env_config_generator_vault detects SG./pplx-/csk-/gho_/xoxb- and skips NTFS junctions/symlinks
+    ext_secret_dir = tmp_path / "external_keep"
+    ext_secret_dir.mkdir()
+    (ext_secret_dir / "ext.py").write_text('EXT_SECRET_KEY = "AIzaSyAbCdEfGhIjKlMnOpQr"\nVAL = os.getenv("OUTSIDE_ENV_VAR")\n', encoding="utf-8")
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text(
+        'SG = "SG.abcdefgh.ijkl"\nPP = "pplx-1234567890abcd"\nCS = "csk-1234567890abcd"\n'
+        'GH = "gho_1234567890abcd"\nSL = "xoxb-123456-7890ab"\nPORT = os.getenv("APP_PORT")\n',
+        encoding="utf-8",
+    )
+    link_path = repo_dir / "linked_ext"
+    if os.name == "nt":
+        proc = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link_path), str(ext_secret_dir)], capture_output=True)
+        assert proc.returncode == 0
+    else:
+        os.symlink(ext_secret_dir, link_path, target_is_directory=True)
+
+    vars_found = vault_mod.scan_for_env_variables(str(repo_dir))
+    assert "APP_PORT" in vars_found
+    assert "OUTSIDE_ENV_VAR" not in vars_found
+
+    leaks = vault_mod.audit_for_secret_leaks(str(repo_dir))
+    assert len(leaks) >= 5
+    assert all("ext.py" not in f["file"] for f in leaks)
+
+    # 3. Bearer ')' boundaries + HTTP/SEO tab/%09 SSRF checks + inspect_ssl_certificate bool/NaN bounds
+    for fn in (http_mod._redact_sensitive, seo_mod._redact_sensitive, port_mod.redact_public_ips):
+        out = fn("(Bearer tokSecret99)")
+        assert out.startswith("(Bearer [") and out.endswith(")") and "tokSecret99" not in out
+
+    assert "control characters" in (http_mod.profile_http_endpoint("https://example.com\t").get("error") or "")
+    assert "control characters" in (http_mod.profile_http_endpoint("https://example.com/%09").get("error") or "")
+    assert "Invalid TLS port" in (http_mod.inspect_ssl_certificate("example.com", port=True).get("error") or "")
+    assert "Invalid TLS timeout" in (http_mod.inspect_ssl_certificate("example.com", timeout=float("nan")).get("error") or "")
+    assert seo_mod._is_internal_url("https://example.com\t") is True
+    assert seo_mod._is_internal_url("https://example.com/%09") is True
+
+
+def test_cycle_321_privacy_0_8_query_at_rebinding_disk_root_pdf_triggers_and_guards(
+    tmp_path, monkeypatch
+):
+    import importlib.util
+    import os
+    import socket
+    import subprocess
+    import pytest
+    pytest.importorskip("bs4")
+    pypdf = pytest.importorskip("pypdf")
+    PdfWriter = pypdf.PdfWriter
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+    def _load_mod(rel: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_c321")
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_c321")
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "seo_c321")
+    sub_mod = _load_mod("02_cybersecurity_recon/subdomain_dns_enum.py", "sub_c321")
+    pdf_mod = _load_mod("05_pdf_document_tools/pdf_metadata_scrubber.py", "pdf_c321")
+    disk_mod = _load_mod("01_windows_sysadmin/disk_space_guard.py", "disk_c321")
+
+    # 1. 0.0.0.0/8 treated as local/blocked across HTTP, Port, SEO & Subdomain; query-string @ preserved
+    q_url = "https://example.org/cb?next=mailto:alice@example.org#tab"
+    assert http_mod._redact_sensitive(q_url) == q_url
+    assert seo_mod._redact_sensitive(q_url) == q_url
+    assert "0.0.0.1" in http_mod._redact_sensitive("bind 0.0.0.1")
+    assert "0.0.0.1" in port_mod.redact_public_ips("bind 0.0.0.1")
+    assert "0.0.0.1" in sub_mod.redact_public_ips("bind 0.0.0.1")
+    assert "Blocked" in (http_mod.profile_http_endpoint("http://0.0.0.1/").get("error") or "")
+    assert "Blocked" in (port_mod.run_port_scan("0.0.0.1", [80]).get("error") or "")
+    assert seo_mod._is_internal_url("http://0.0.0.1/") is True
+
+    # 2. Multi-record DNS rebinding (public + IMDS on 2nd A record) blocked in HTTP & Port scanner
+    multi_infos = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0)),
+    ]
+    monkeypatch.setattr(http_mod.socket, "getaddrinfo", lambda *a, **kw: multi_infos)
+    assert "blocked" in (http_mod.profile_http_endpoint("https://rebind.example.org/").get("error") or "").lower()
+    monkeypatch.setattr(port_mod.socket, "getaddrinfo", lambda *a, **kw: multi_infos)
+    assert "blocked" in (port_mod.run_port_scan("rebind.example.org", [80]).get("error") or "").lower()
+    assert "control" in (port_mod.run_port_scan("example.org\x7f", [80]).get("error") or "").lower()
+    assert "concurrency" in (port_mod.run_port_scan("93.184.216.34", [80], concurrency=True).get("error") or "").lower()  # type: ignore[arg-type]
+
+    # 3. Subdomain normalize_domain rejects %09/C0/DEL and run_enumeration rejects bool threads
+    with pytest.raises(ValueError):
+        sub_mod.normalize_domain("example.org\x7f")
+    with pytest.raises(ValueError):
+        sub_mod.run_enumeration("example.org", ["www"], threads=True, check_wildcard=False)  # type: ignore[arg-type]
+
+    # 4. PDF scrubber detects & removes per-page /Metadata, /PieceInfo, /FileAttachment, /Screen & ms-word: URI
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=250, height=250)
+    page[NameObject("/PieceInfo")] = DictionaryObject({NameObject("/Tag"): TextStringObject("secret")})
+    file_att = DictionaryObject({
+        NameObject("/Type"): NameObject("/Annot"),
+        NameObject("/Subtype"): NameObject("/FileAttachment"),
+    })
+    screen_ann = DictionaryObject({
+        NameObject("/Type"): NameObject("/Annot"),
+        NameObject("/Subtype"): NameObject("/Screen"),
+    })
+    msword_uri = DictionaryObject({
+        NameObject("/Type"): NameObject("/Annot"),
+        NameObject("/Subtype"): NameObject("/Link"),
+        NameObject("/A"): DictionaryObject({
+            NameObject("/S"): NameObject("/URI"),
+            NameObject("/URI"): TextStringObject("ms-word:ofe|u|https://evil.example/doc.docx"),
+        }),
+    })
+    page[NameObject("/Annots")] = ArrayObject([file_att, screen_ann, msword_uri])
+    dirty_pdf = tmp_path / "c321_dirty.pdf"
+    with open(dirty_pdf, "wb") as f:
+        writer.write(f)
+    pre_audit = pdf_mod.audit_pdf_metadata(str(dirty_pdf))
+    assert {"/PieceInfo", "/FileAttachment", "/Screen", "/DangerousURI"} <= set(pre_audit["risk_flags"])
+
+    clean_pdf = tmp_path / "c321_clean.pdf"
+    assert pdf_mod.scrub_pdf_metadata(str(dirty_pdf), str(clean_pdf)) is True
+    post_audit = pdf_mod.audit_pdf_metadata(str(clean_pdf))
+    for removed in ("/PieceInfo", "/FileAttachment", "/Screen", "/DangerousURI"):
+        assert removed not in post_audit["risk_flags"]
+
+    # 5. disk_space_guard rejects top-level NTFS junction / symlink roots and bool parameters cleanly
+    real_dir = tmp_path / "real_keep"
+    real_dir.mkdir()
+    (real_dir / "a.txt").write_text("hello", encoding="utf-8")
+    junction_dir = tmp_path / "junction_root"
+    if os.name == "nt":
+        j_proc = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(junction_dir), str(real_dir)], capture_output=True)
+        assert j_proc.returncode == 0
+    else:
+        os.symlink(real_dir, junction_dir, target_is_directory=True)
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        disk_mod.scan_storage(str(junction_dir))
+    with pytest.raises(ValueError, match="top_n"):
+        disk_mod.scan_storage(str(real_dir), top_n=True)  # type: ignore[arg-type]
+    with pytest.raises(FileNotFoundError):
+        disk_mod.scan_storage(str(tmp_path / "missing_dir_xyz"))
+
+
+def test_cycle_341_pdf_acroform_imds_merge_atomic_reparse_precision_nonnumeric_port_and_exif_guards(
+    tmp_path, monkeypatch
+):
+    import importlib.util
+    import types
+    import pytest
+    from pathlib import Path
+    pytest.importorskip("bs4")
+    pypdf = pytest.importorskip("pypdf")
+    PdfWriter = pypdf.PdfWriter
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+    def _load_mod(rel: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    scrubber = _load_mod("05_pdf_document_tools/pdf_metadata_scrubber.py", "scrubber_c341")
+    merger = _load_mod("05_pdf_document_tools/pdf_merge_splitter.py", "merger_c341")
+    disk_mod = _load_mod("01_windows_sysadmin/disk_space_guard.py", "disk_c341")
+    hash_mod = _load_mod("08_file_storage_systems/hash_integrity_verifier.py", "hash_c341")
+    vault_mod = _load_mod("09_developer_productivity/env_config_generator_vault.py", "vault_c341")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_c341")
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "seo_c341")
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_c341")
+    exif_mod = _load_mod("10_media_image_processing/image_exif_sanitizer.py", "exif_c341")
+
+    # 1. PDF IMDS URI host unspecified/multicast + AcroForm /Fields /AA & /A scrub + size cap + fsync
+    for bad_uri_host in ("0.0.0.0", "::", "224.0.0.1"):
+        assert scrubber._is_imds_uri_host(bad_uri_host) is True
+
+    w = PdfWriter()
+    w.add_blank_page(width=200, height=200)
+    fld = DictionaryObject({
+        NameObject("/FT"): NameObject("/Tx"),
+        NameObject("/T"): TextStringObject("Field1"),
+        NameObject("/AA"): DictionaryObject({NameObject("/K"): DictionaryObject({NameObject("/S"): NameObject("/JavaScript")})}),
+        NameObject("/A"): DictionaryObject({NameObject("/S"): NameObject("/URI"), NameObject("/URI"): TextStringObject("http://0.0.0.0/hook")}),
+    })
+    w._root_object[NameObject("/AcroForm")] = DictionaryObject({
+        NameObject("/Fields"): ArrayObject([fld]),
+        NameObject("/CO"): ArrayObject([]),
+    })
+    dirty_acro = tmp_path / "dirty_acro.pdf"
+    with open(dirty_acro, "wb") as fh:
+        w.write(fh)
+
+    pre = scrubber.audit_pdf_metadata(str(dirty_acro))
+    assert {"/AA", "/MetadataURI", "/AcroFormCO"} <= set(pre["risk_flags"])
+
+    clean_acro = tmp_path / "clean_acro.pdf"
+    fsync_calls = []
+    real_fsync = scrubber.os.fsync
+    with monkeypatch.context() as mp:
+        mp.setattr(scrubber.os, "fsync", lambda fd: (fsync_calls.append(fd), real_fsync(fd))[1])
+        assert scrubber.scrub_pdf_metadata(str(dirty_acro), str(clean_acro)) is True
+        assert len(fsync_calls) == 1
+    post = scrubber.audit_pdf_metadata(str(clean_acro))
+    assert post["risk_flags"] == []
+
+    # 2. pdf_merge_splitter atomic fsync, size cap, overwrite/bool/symlink guards
+    merged_pdf = tmp_path / "merged.pdf"
+    m_fsync = []
+    with monkeypatch.context() as mp:
+        mp.setattr(merger.os, "fsync", lambda fd: (m_fsync.append(fd), real_fsync(fd))[1])
+        assert merger.merge_pdfs([str(clean_acro), str(clean_acro)], str(merged_pdf)) == 2
+        assert len(m_fsync) == 1
+        split_out = tmp_path / "split.pdf"
+        assert merger.split_pdf(str(merged_pdf), str(split_out), "1", rotate_deg=90) == 1
+        assert len(m_fsync) == 2
+
+    with pytest.raises(ValueError, match="overwrite"):
+        merger.merge_pdfs([str(clean_acro)], str(clean_acro))
+    with pytest.raises(ValueError, match="rotate_deg"):
+        merger.split_pdf(str(clean_acro), str(tmp_path / "x.pdf"), "1", rotate_deg=True)  # type: ignore[arg-type]
+    with monkeypatch.context() as mp:
+        mp.setattr(merger, "_MAX_PDF_BYTES", 8)
+        with pytest.raises(ValueError, match="maximum allowed size"):
+            merger.split_pdf(str(clean_acro), str(tmp_path / "x2.pdf"), "1")
+
+    # 3. NTFS reparse tag precision across arsenal modules (OneDrive 0x9000101A vs junction 0xA0000003)
+    fake_lstat = lambda p: types.SimpleNamespace(
+        st_mode=0o100644,
+        st_file_attributes=0x400,
+        st_reparse_tag=0x9000101A if "onedrive" in str(p) else (0xA0000003 if "junction" in str(p) else 0),
+    )
+    od_p = tmp_path / "onedrive_doc"
+    jn_p = tmp_path / "junction_doc"
+    for mod, fn_name in (
+        (scrubber, "_is_symlink_or_reparse"),
+        (merger, "_is_symlink_or_reparse"),
+        (disk_mod, "_is_reparse_or_symlink"),
+        (hash_mod, "_is_reparse_or_symlink"),
+        (vault_mod, "_is_reparse_or_symlink"),
+        (exif_mod, "_is_reparse_or_symlink"),
+    ):
+        fn = getattr(mod, fn_name)
+        with monkeypatch.context() as mp:
+            mp.setattr(mod.os.path, "islink", lambda p: False)
+            mp.setattr(mod.os, "lstat", fake_lstat)
+            assert fn(od_p) is False
+            assert fn(jn_p) is True
+
+    # 4. Extended _KV_SECRET_RE & http.client nonnumeric port userinfo scrubbing
+    sec_line = "x_auth_token=tok1 db_password='secret2' proxy_pass=px3 smtp_pass=mail4 nonnumeric port: 'pwLeak9@203.0.113.5'"
+    for fn in (http_mod._redact_sensitive, seo_mod._redact_sensitive):
+        s_out = fn(sec_line)
+        for leak in ("tok1", "secret2", "px3", "mail4", "pwLeak9", "203.0.113.5"):
+            assert leak not in s_out
+        assert "[REDACTED-IP]" in s_out
+        assert fn(s_out) == s_out
+    p_out = port_mod.redact_public_ips("db_password='secret2' smtp_pass=mail4")
+    assert "secret2" not in p_out and "mail4" not in p_out
+
+    # 5. EXIF sanitizer rejects symlinks
+    sym_img = tmp_path / "sym.png"
+    with monkeypatch.context() as mp:
+        mp.setattr(exif_mod.os.path, "islink", lambda p: str(p) == str(sym_img))
+        with pytest.raises(ValueError, match="symlink/reparse"):
+            exif_mod.audit_image_exif(str(sym_img))
+        assert exif_mod.strip_image_exif(sym_img, tmp_path / "out.png") is False
+
+
+def test_cycle_354_port_smtp_redaction_ancestor_junctions_and_dns_timeout(tmp_path, monkeypatch):
+    import importlib.util
+    import os
+    import stat
+    from types import SimpleNamespace
+    import pytest
+    pypdf = pytest.importorskip("pypdf")
+    PdfWriter = pypdf.PdfWriter
+
+    def _load_mod(rel: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_c354")
+    smtp_mod = _load_mod("03_network_protocols/smtp_deliverability_checker.py", "smtp_c354")
+    scrubber = _load_mod("05_pdf_document_tools/pdf_metadata_scrubber.py", "scrubber_c354")
+    merger = _load_mod("05_pdf_document_tools/pdf_merge_splitter.py", "merger_c354")
+
+    # 1. nonnumeric port + extended secrets + non-str guards + idempotency in port & smtp checkers
+    sample = (
+        r"InvalidURL: nonnumeric port: 'bob:PwLeak99@198.51.100.44' "
+        r"session_token=s1 id_token=i2 csrf_token=c3 X-CSRF-Token: xc4 "
+        r"https://u:p@example.org C:\Users\Abdelrahman\mail.txt"
+    )
+    for fn in (port_mod.redact_public_ips, smtp_mod.redact_public_ips):
+        once = fn(sample)
+        for leak in ("bob", "PwLeak99", "198.51.100.44", "s1", "i2", "c3", "xc4", "u:p", "Abdelrahman"):
+            assert leak not in once
+        assert "[REDACTED-IP]" in once
+        assert "[REDACTED-SECRET]" in once
+        assert "[REDACTED-USER]" in once
+        assert fn(once) == once
+        assert fn(None) == ""  # type: ignore[arg-type]
+        assert fn(12345) == "12345"  # type: ignore[arg-type]
+
+    # 2. Ancestor NTFS junction rejection across PDF scrubber & merger (+ OneDrive cloud tag pass-through)
+    parent_dir = tmp_path / "pdf_parent"
+    sub_dir = parent_dir / "nested"
+    sub_dir.mkdir(parents=True)
+    in_pdf = sub_dir / "sample.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    with open(in_pdf, "wb") as fh:
+        writer.write(fh)
+
+    real_lstat = os.lstat
+
+    def _onedrive_lstat(path_arg, *args, **kwargs):
+        if os.fspath(path_arg) == str(parent_dir):
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_reparse_tag=0x9000101A)
+        return real_lstat(path_arg, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _onedrive_lstat)
+        assert scrubber._has_symlink_or_reparse_ancestor(in_pdf) is False
+        assert merger._has_symlink_or_reparse_ancestor(in_pdf) is False
+
+    def _junction_parent_lstat(path_arg, *args, **kwargs):
+        if os.fspath(path_arg) == str(parent_dir):
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        return real_lstat(path_arg, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _junction_parent_lstat)
+        assert scrubber._has_symlink_or_reparse_ancestor(in_pdf) is True
+        with pytest.raises(ValueError, match="symlink/reparse"):
+            scrubber.audit_pdf_metadata(str(in_pdf))
+        with pytest.raises(ValueError, match="symlink/reparse"):
+            scrubber.scrub_pdf_metadata(str(in_pdf), str(sub_dir / "out.pdf"))
+        with pytest.raises(ValueError, match="symlink/reparse"):
+            merger.merge_pdfs([str(in_pdf)], str(sub_dir / "merged.pdf"))
+        with pytest.raises(ValueError, match="symlink/reparse"):
+            merger.split_pdf(str(in_pdf), str(sub_dir / "split.pdf"), "1")
+
+    # 3. SMTP query_txt_record sets explicit DNS resolver timeout & lifetime (no indefinite hang)
+    if smtp_mod.HAS_DNSPY:
+        seen_cfg = {}
+
+        class _FakeResolver:
+            def __init__(self):
+                self.nameservers = []
+                self.timeout = None
+                self.lifetime = None
+
+            def resolve(self, qname, rtype):
+                seen_cfg["timeout"] = self.timeout
+                seen_cfg["lifetime"] = self.lifetime
+                return []
+
+        with monkeypatch.context() as mp:
+            mp.setattr(smtp_mod.dns.resolver, "Resolver", _FakeResolver)
+            assert smtp_mod.query_txt_record("example.com") == []
+            assert seen_cfg["timeout"] == 3.0
+            assert seen_cfg["lifetime"] == 3.0
+
+
+def test_cycle_379_imds_local_xsrf_zone_and_non_str_guards(tmp_path, monkeypatch):
+    """Verify Azure/Oracle/Tencent IMDS & .local blocks, %zone IPv6 + XSRF scrubbing, non-str guards, and ancestor junctions."""
+    import importlib.util
+    import stat
+    from types import SimpleNamespace
+    import pytest
+
+    pytest.importorskip("bs4")
+
+    def _load_mod(rel: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        return mod
+
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "meta_seo_auditor_379")
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_vulnerability_scanner_379")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_latency_monitor_379")
+
+    # 1. Non-str & expanded cloud IMDS + .local SSRF blocks
+    assert seo_mod._is_internal_url(None) is True
+    assert seo_mod._is_internal_url(12345) is True
+    bad_seo = seo_mod.audit_url_seo(12345)
+    assert bad_seo["score"] == 0 and bad_seo["warnings"]
+
+    for target_url in (
+        "http://168.63.129.16/machine/?comp=goalstate",
+        "http://192.0.0.192/opc/v2/instance/",
+        "http://metadata.azure.internal/metadata/instance",
+        "http://metadata.tencentyun.com/latest/meta-data/",
+        "http://[::ffff:168.63.129.16]/machine",
+    ):
+        assert seo_mod._is_internal_url(target_url) is True
+
+    for net_url in (
+        "http://168.63.129.16/machine",
+        "http://192.0.0.192/opc/v2/instance/",
+        "http://metadata.azure.internal/",
+        "http://metadata.tencentyun.com/",
+        "http://nas.local/",
+    ):
+        http_res = http_mod.profile_http_endpoint(net_url, timeout=0.5)
+        assert "Blocked" in (http_res.get("error") or "")
+
+    assert "non-empty string" in (http_mod.profile_http_endpoint(12345, timeout=0.5).get("error") or "")
+    assert "non-empty string" in (port_mod.run_port_scan(12345, [80]).get("error") or "")
+
+    for host in ("168.63.129.16", "192.0.0.192", "metadata.azure.internal", "metadata.tencentyun.com", "printer.local"):
+        port_res = port_mod.run_port_scan(host, [80], concurrency=1, timeout=0.2)
+        assert "Blocked" in (port_res.get("error") or "")
+
+    # 2. Scoped IPv6 (%zone), XSRF/CSRF cookies/headers, and non-str redaction parity
+    sample = "addr=[2001:db8::1%eth0] bare=2001:db8::2%wlan0 lan=[fe80::1%eth0] X-XSRF-Token: xsrfVal123 csrftoken=csrfCookie99"
+    for fn in (seo_mod._redact_sensitive, http_mod._redact_sensitive, port_mod.redact_public_ips):
+        assert fn(None) == ""
+        assert fn(42) == "42"
+        scrubbed = fn(sample)
+        assert "2001:db8::1" not in scrubbed and "2001:db8::2" not in scrubbed
+        assert "[fe80::1%eth0]" in scrubbed
+        assert "xsrfVal123" not in scrubbed and "csrfCookie99" not in scrubbed
+        assert "[REDACTED-IP]" in scrubbed
+
+    # 3. meta_seo_auditor CLI --out refuses junction/symlink grandparent ancestor
+    html_src = tmp_path / "sample.html"
+    html_src.write_text("<html lang='en'><head><title>Test</title></head><body><h1>Hi</h1></body></html>", encoding="utf-8")
+    gp = tmp_path / "gp"
+    sub = gp / "sub"
+    sub.mkdir(parents=True, exist_ok=True)
+    out_json = sub / "seo_out.json"
+    real_lstat = os.lstat
+
+    def _gp_junction_lstat(path_arg, *args, **kwargs):
+        if os.fspath(path_arg) == str(gp):
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        return real_lstat(path_arg, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _gp_junction_lstat)
+        mp.setattr("sys.argv", ["meta_seo_auditor.py", str(html_src), "--file", "--out", str(out_json), "--json"])
+        with pytest.raises(SystemExit) as exc:
+            seo_mod.main()
+        assert exc.value.code == 2
+        assert not out_json.exists()
+
+    # 4. Verify CLI --file works cleanly when there is no junction/symlink ancestor (fixes Path(args.file) TypeError)
+    clean_out = tmp_path / "clean_seo.json"
+    with monkeypatch.context() as mp:
+        mp.setattr("sys.argv", ["meta_seo_auditor.py", str(html_src), "--file", "--out", str(clean_out), "--json"])
+        seo_mod.main()
+    assert clean_out.exists() and '"title": "Test"' in clean_out.read_text(encoding="utf-8")
+
+
+def test_cycle_408_apikey_http_grandparent_junction_and_seo_file_cap(tmp_path, monkeypatch) -> None:
+    """Verify ApiKey/Api-Key scrubbing across security/HTTP/SEO tools, grandparent junction blocking in HTTP CLI, and 32 MiB SEO cap."""
+    import importlib.util
+    import os
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+    import pytest
+
+    pytest.importorskip("bs4")
+    root = Path(__file__).resolve().parent.parent
+
+    def _load_mod(rel_path: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, str(root / rel_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_vulnerability_scanner_408")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_latency_monitor_408")
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "meta_seo_auditor_408")
+
+    sample = (
+        "Authorization: ApiKey Secret~Key_987654 "
+        "Proxy-Authorization: Api-Key Proxy~Secret_1234 "
+        "standalone ApiKey standAlone~Key12345 "
+        "--api-key cliSecret99"
+    )
+    for fn in (port_mod.redact_public_ips, http_mod._redact_sensitive, seo_mod._redact_sensitive):
+        once = fn(sample)
+        assert fn(once) == once
+        for leak in ("Secret~Key_987654", "Proxy~Secret_1234", "standAlone~Key12345", "cliSecret99"):
+            assert leak not in once
+        assert "--api-key [REDACTED" in once
+
+    gp = tmp_path / "http_gp"
+    sub = gp / "nested"
+    sub.mkdir(parents=True)
+    out_http = sub / "latency.json"
+    real_lstat = os.lstat
+
+    def _gp_lstat(path_arg, *args, **kwargs):
+        if os.fspath(path_arg) == str(gp):
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        return real_lstat(path_arg, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _gp_lstat)
+        mp.setattr("sys.argv", ["http_latency_monitor.py", "http://127.0.0.1:1", "--timeout", "0.1", "--out", str(out_http), "--json"])
+        with pytest.raises(SystemExit) as exc:
+            http_mod.main()
+        assert exc.value.code == 2
+        assert not out_http.exists()
+
+    big_html = tmp_path / "big.html"
+    big_html.write_text("<html></html>", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "getsize", lambda _p: (32 * 1024 * 1024) + 1)
+        mp.setattr("sys.argv", ["meta_seo_auditor.py", str(big_html), "--file", "--json"])
+        with pytest.raises(SystemExit) as exc:
+            seo_mod.main()
+        assert exc.value.code == 2
+
+
+def test_cycle_431_cli_flag_guards_non_secret_and_fail_closed_seo_http_port_toctou(
+    tmp_path, monkeypatch
+) -> None:
+    """Verify (?<!-) CLI guards, non-secret safety, fail-closed lstat, and S_ISREG HTML read across arsenal tools."""
+    import importlib.util
+    import os
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+    import pytest
+
+    pytest.importorskip("bs4")
+    root = Path(__file__).resolve().parent.parent
+
+    def _load_mod(rel_path: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, str(root / rel_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_vulnerability_scanner_431")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_latency_monitor_431")
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "meta_seo_auditor_431")
+
+    sample = (
+        "token=ApiKey Secret~Key_1234 "
+        "--token Secret~Key_1234 "
+        "-api-key singleHyphen99 "
+        "note=the apikey is missing "
+        "non-secret value"
+    )
+    for fn in (port_mod.redact_public_ips, http_mod._redact_sensitive, seo_mod._redact_sensitive):
+        once = fn(sample)
+        assert fn(once) == once
+        for leak in ("Secret~Key_1234", "singleHyphen99"):
+            assert leak not in once
+        assert "token=ApiKey [REDACTED" in once
+        assert "--token [REDACTED" in once
+        assert "-api-key [REDACTED" in once
+        assert "the apikey is missing" in once
+        assert "non-secret value" in once
+
+    # meta_seo_auditor --file rejects FIFO/non-regular files and PermissionError in lstat
+    html_src = tmp_path / "sample.html"
+    html_src.write_text("<html><head><title>OK</title></head><body><h1>Hi</h1></body></html>", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", lambda _p: SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_file_attributes=0))
+        mp.setattr("sys.argv", ["meta_seo_auditor.py", str(html_src), "--file", "--json"])
+        with pytest.raises(SystemExit) as exc:
+            seo_mod.main()
+        assert exc.value.code == 2
+
+    real_lstat = os.lstat
+
+    def _perm_on_target(target_path: Path):
+        def _inner(p, *args, **kwargs):
+            if os.fspath(p) == str(target_path):
+                raise PermissionError("blocked")
+            return real_lstat(p, *args, **kwargs)
+        return _inner
+
+    http_out = tmp_path / "http_perm.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _perm_on_target(http_out))
+        mp.setattr("sys.argv", ["http_latency_monitor.py", "http://127.0.0.1:1", "--timeout", "0.1", "--out", str(http_out), "--json"])
+        with pytest.raises(SystemExit) as exc:
+            http_mod.main()
+        assert exc.value.code == 2
+        assert not http_out.exists()
+
+    port_out = tmp_path / "port_perm.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            port_mod,
+            "run_port_scan",
+            lambda *a, **k: {"target": "127.0.0.1", "duration_sec": 0.01, "open_ports_count": 0, "open_ports": []},
+        )
+        mp.setattr(os, "lstat", _perm_on_target(port_out))
+        mp.setattr("sys.argv", ["port_vulnerability_scanner.py", "127.0.0.1", "--out", str(port_out), "--json"])
+        with pytest.raises(ValueError, match="Refusing symlink/reparse"):
+            port_mod.main()
+        assert not port_out.exists()
+
+
+def test_cycle_453_hyphen_bearer_smtp_prose_ssl_ssrf_and_seo_html_toctou(
+    tmp_path, monkeypatch
+) -> None:
+    """Verify hyphenated Bearer nodeIDs, non-bearer check-up & SMTP prose safety, SSL IMDS/IPv6 SNI guards, and SEO HTML TOCTOU parity."""
+    import importlib.util
+    import os
+    import socket
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+    import pytest
+
+    pytest.importorskip("bs4")
+    root = Path(__file__).resolve().parent.parent
+
+    def _load_mod(rel_path: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, str(root / rel_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_vulnerability_scanner_453")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_latency_monitor_453")
+    smtp_mod = _load_mod("03_network_protocols/smtp_deliverability_checker.py", "smtp_deliverability_checker_453")
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "meta_seo_auditor_453")
+
+    sample = (
+        "node[foo-Bearer tokNode88] "
+        "[203.0.113.55-Bearer tokSecret77] "
+        "v6=[2001:db8::42%eth0] "
+        "Authorization: ApiKey Secret~Key_1234 "
+        "non-bearer header non-bearer check-up non-token label non-secret value post-token summary"
+    )
+    for fn in (
+        port_mod.redact_public_ips,
+        http_mod._redact_sensitive,
+        smtp_mod.redact_public_ips,
+        seo_mod._redact_sensitive,
+    ):
+        once = fn(sample)
+        assert fn(once) == once
+        for leak in ("tokNode88", "tokSecret77", "203.0.113.55", "2001:db8::42", "Secret~Key_1234"):
+            assert leak not in once
+        assert "node[foo-Bearer [REDACTED" in once
+        assert "[[REDACTED-IP]-Bearer [REDACTED" in once
+        for prose in (
+            "non-bearer header",
+            "non-bearer check-up",
+            "non-token label",
+            "non-secret value",
+            "post-token summary",
+        ):
+            assert prose in once
+
+    # Direct inspect_ssl_certificate blocks IMDS/localdomains and normalizes bracketed IPv6 %zone server_hostname
+    for bad_tls_target in ("169.254.169.254", "metadata.azure.internal", "printer.local"):
+        res_bad = http_mod.inspect_ssl_certificate(bad_tls_target)
+        assert res_bad["error"] and "Blocked" in res_bad["error"]
+
+    seen_sni = []
+
+    class _FakeSSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def version(self):
+            return "TLSv1.3"
+
+        def getpeercert(self):
+            return {"subject": ((("commonName", "v6.example.org"),),)}
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _FakeCtx:
+        def wrap_socket(self, _sock, server_hostname=None):
+            seen_sni.append(server_hostname)
+            return _FakeSSock()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(http_mod.socket, "getaddrinfo", lambda h, p, *a, **k: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::42", p, 0, 0))])
+        mp.setattr(http_mod.socket, "create_connection", lambda *a, **k: _FakeConn())
+        mp.setattr(http_mod.ssl, "create_default_context", lambda: _FakeCtx())
+        res_v6 = http_mod.inspect_ssl_certificate("[2001:db8::42%eth0]")
+    assert res_v6["subject"] == "v6.example.org"
+    assert seen_sni == ["2001:db8::42"]
+
+    # meta_seo_auditor --file blocks TOCTOU inode swap between lstat and fstat
+    html_src = tmp_path / "toctou_seo.html"
+    html_src.write_text("<html><head><title>SEO</title></head><body><h1>Hi</h1></body></html>", encoding="utf-8")
+    real_lstat = os.lstat
+
+    def _toctou_lstat(p, *args, **kwargs):
+        if os.fspath(p) == str(html_src):
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600,
+                st_file_attributes=0,
+                st_size=20,
+                st_dev=777777,
+                st_ino=666666,
+            )
+        return real_lstat(p, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _toctou_lstat)
+        mp.setattr("sys.argv", ["meta_seo_auditor.py", str(html_src), "--file", "--json"])
+        with pytest.raises(SystemExit) as exc:
+            seo_mod.main()
+        assert exc.value.code == 2
+
+
+def test_cycle_471_non_secret_kv_seo_relative_canonical_and_pdf_kids_imds_toctou(
+    tmp_path, monkeypatch
+) -> None:
+    """Verify hyphenated non-secret KV preservation, relative canonical warning, and PDF /Kids + IMDS + TOCTOU guards."""
+    import importlib.util
+    import os
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+    import pytest
+
+    pytest.importorskip("bs4")
+    root = Path(__file__).resolve().parent.parent
+
+    def _load_mod(rel_path: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, str(root / rel_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    port_mod = _load_mod("02_cybersecurity_recon/port_vulnerability_scanner.py", "port_vulnerability_scanner_471")
+    http_mod = _load_mod("03_network_protocols/http_latency_monitor.py", "http_latency_monitor_471")
+    smtp_mod = _load_mod("03_network_protocols/smtp_deliverability_checker.py", "smtp_deliverability_checker_471")
+    pdf_mod = _load_mod("05_pdf_document_tools/pdf_metadata_scrubber.py", "pdf_metadata_scrubber_471")
+    seo_mod = _load_mod("06_web_scraping_leads/meta_seo_auditor.py", "meta_seo_auditor_471")
+
+    # 1. Non-secret hyphenated KV prose stays intact while hyphen-attached secrets redact across all 4 modules
+    sample = (
+        "non-secret=keepme non-token=safe non-password=keep "
+        "api-key read-only mode "
+        "node[foo-Bearer tokNode88] app-token=HyphenTok88 helper-203.0.113.77-token=secretVal99.cmd secret=RealPass12"
+    )
+    for fn in (
+        port_mod.redact_public_ips,
+        http_mod._redact_sensitive,
+        smtp_mod.redact_public_ips,
+        seo_mod._redact_sensitive,
+    ):
+        cleaned = fn(sample)
+        assert fn(cleaned) == cleaned
+        for kept in ("non-secret=keepme", "non-token=safe", "non-password=keep", "api-key read-only mode"):
+            assert kept in cleaned
+        for leak in ("tokNode88", "HyphenTok88", "secretVal99", "RealPass12", "203.0.113.77"):
+            assert leak not in cleaned
+        assert "node[foo-Bearer [REDACTED" in cleaned
+        assert "app-token=[REDACTED" in cleaned
+        assert "helper-[REDACTED-IP]-token=[REDACTED" in cleaned
+        assert "secret=[REDACTED" in cleaned
+
+    # 2. SEO auditor catches relative rel=canonical and empty-first duplicate canonicals
+    rel_html = (
+        '<html lang="en"><head><title>Valid Portfolio SEO Page Title Here</title>'
+        '<meta name="description" content="Complete valid meta description exceeding seventy characters for SEO validation">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta property="og:title" content="Test"><meta property="og:image" content="https://example.org/img.png">'
+        '<link rel="canonical" href="/relative/path">'
+        '</head><body><h1>Headline</h1></body></html>'
+    )
+    rel_audit = seo_mod.audit_html_seo(rel_html)
+    assert any("absolute http(s)" in w for w in rel_audit["warnings"])
+
+    # 3. PDF scrubber detects ms-cxh:/powershell:/Azure/Oracle IMDS, nested /Kids triggers, and TOCTOU swaps
+    for uri in ("ms-cxh://signin.example", "ms-cxh-full://setup", "powershell:whoami", "jscript:eval(1)"):
+        assert pdf_mod._classify_uri_risk(uri) == "/DangerousURI"
+    for imds in (
+        "http://168.63.129.16/machine",
+        "http://192.0.0.192/opc/v2/instance/",
+        "http://metadata.azure.internal/metadata/instance",
+        "http://metadata.tencentyun.com/latest/meta-data/",
+    ):
+        assert pdf_mod._classify_uri_risk(imds) == "/MetadataURI"
+
+    pypdf = pytest.importorskip("pypdf")
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+    w = pypdf.PdfWriter()
+    w.add_blank_page(width=200, height=200)
+    kid_widget = DictionaryObject({
+        NameObject("/Subtype"): NameObject("/Widget"),
+        NameObject("/A"): DictionaryObject({
+            NameObject("/S"): NameObject("/JavaScript"),
+            NameObject("/JS"): TextStringObject("app.alert('nested');"),
+        }),
+    })
+    parent_field = DictionaryObject({
+        NameObject("/FT"): NameObject("/Btn"),
+        NameObject("/T"): TextStringObject("GroupBtn"),
+        NameObject("/Kids"): ArrayObject([w._add_object(kid_widget)]),
+    })
+    w._root_object[NameObject("/AcroForm")] = DictionaryObject({
+        NameObject("/Fields"): ArrayObject([w._add_object(parent_field)]),
+    })
+    nested_pdf = tmp_path / "nested_kids.pdf"
+    clean_pdf = tmp_path / "clean_kids.pdf"
+    with open(nested_pdf, "wb") as f:
+        w.write(f)
+
+    pre = pdf_mod.audit_pdf_metadata(str(nested_pdf))
+    assert "/JavaScript" in pre["risk_flags"]
+    assert pdf_mod.scrub_pdf_metadata(str(nested_pdf), str(clean_pdf)) is True
+    post = pdf_mod.audit_pdf_metadata(str(clean_pdf))
+    assert "/JavaScript" not in post["risk_flags"]
+
+    sub_dir = tmp_path / "dir_not_pdf"
+    sub_dir.mkdir()
+    with pytest.raises(ValueError, match="non-regular"):
+        pdf_mod.audit_pdf_metadata(str(sub_dir))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "islink", lambda _p: False)
+        mp.setattr(
+            os,
+            "lstat",
+            lambda _p: SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600,
+                st_file_attributes=0,
+                st_size=100,
+                st_dev=111222,
+                st_ino=333444,
+            ),
+        )
+        with pytest.raises(ValueError, match="TOCTOU"):
+            pdf_mod.scrub_pdf_metadata(str(clean_pdf), str(tmp_path / "out_toctou.pdf"))
+
+
+def test_cycle_489_auth_kv_compound_arabic_rtl_hreflang_empty_h1_and_acroform_direct_js(tmp_path: Path) -> None:
+    """Verify auth= redaction, Arabic dir='rtl' / hreflang / empty-H1 SEO checks, and deep AcroForm direct /JS scrub."""
+    import importlib
+    import pytest
+
+    pytest.importorskip("bs4")
+    seo_mod = importlib.import_module("06_web_scraping_leads.meta_seo_auditor")
+    pdf_mod = importlib.import_module("05_pdf_document_tools.pdf_metadata_scrubber")
+    port_mod = importlib.import_module("02_cybersecurity_recon.port_vulnerability_scanner")
+
+    sample = (
+        "non-secret=keepme non-token=safe non-password=keep non-auth=keep "
+        "auth=AuthSecret99 app-token=\"HyphenTok88\" helper-203.0.113.77-token=secretVal99.cmd"
+    )
+    for fn, tag in (
+        (seo_mod._redact_sensitive, "[REDACTED-CREDENTIAL]"),
+        (port_mod.redact_public_ips, "[REDACTED-SECRET]"),
+    ):
+        cleaned = fn(sample)
+        assert fn(cleaned) == cleaned
+        for kept in ("non-secret=keepme", "non-token=safe", "non-password=keep", "non-auth=keep"):
+            assert kept in cleaned
+        for leak in ("AuthSecret99", "HyphenTok88", "secretVal99", "203.0.113.77"):
+            assert leak not in cleaned
+        assert f"auth={tag}" in cleaned
+        assert f"helper-[REDACTED-IP]-token={tag}" in cleaned
+
+    ar_html = (
+        '<!DOCTYPE html><html lang="ar"><head>'
+        '<title>دليل الأمان وتحسين محركات البحث الكامل</title>'
+        '<meta name="description" content="دليل تقني متكامل لتحسين ظهور المستودعات والمشاريع العربية في نتائج البحث.">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta property="og:title" content="دليل الأمان">'
+        '<meta property="og:image" content="https://example.org/banner.png">'
+        '<link rel="canonical" href="https://example.org/ar/">'
+        '<link rel="alternate" hreflang="ar" href="https://example.org/ar/">'
+        '<link rel="alternate" hreflang="en" href="https://example.org/en/">'
+        '</head><body><h1>   </h1></body></html>'
+    )
+    bad_seo = seo_mod.audit_html_seo(ar_html)
+    assert any("dir='rtl'" in w for w in bad_seo["warnings"])
+    assert bad_seo["headings"]["h1"] == []
+    assert any("Missing <h1>" in w for w in bad_seo["warnings"])
+    assert {"hreflang": "ar", "href": "https://example.org/ar/"} in bad_seo["hreflang_links"]
+    assert {"hreflang": "en", "href": "https://example.org/en/"} in bad_seo["hreflang_links"]
+
+    good_seo = seo_mod.audit_html_seo(
+        ar_html.replace('<html lang="ar">', '<html lang="ar" dir="rtl">').replace("<h1>   </h1>", "<h1>دليل الأمان</h1>")
+    )
+    assert not any("dir='rtl'" in w for w in good_seo["warnings"])
+    assert good_seo["headings"]["h1"] == ["دليل الأمان"]
+
+    pypdf = pytest.importorskip("pypdf")
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+    w = pypdf.PdfWriter()
+    w.add_blank_page(width=200, height=200)
+    node: DictionaryObject = DictionaryObject({
+        NameObject("/FT"): NameObject("/Btn"),
+        NameObject("/T"): TextStringObject("DirectJsLeaf"),
+        NameObject("/JS"): TextStringObject("app.alert('direct_js');"),
+        NameObject("/AA"): DictionaryObject({
+            NameObject("/E"): DictionaryObject({
+                NameObject("/S"): NameObject("/Launch"),
+                NameObject("/F"): TextStringObject("cmd.exe"),
+            }),
+        }),
+    })
+    for level in range(6):
+        node = DictionaryObject({
+            NameObject("/T"): TextStringObject(f"Group{level}"),
+            NameObject("/Kids"): ArrayObject([w._add_object(node)]),
+        })
+    w._root_object[NameObject("/AcroForm")] = DictionaryObject({
+        NameObject("/Fields"): ArrayObject([w._add_object(node)]),
+    })
+    deep_pdf = tmp_path / "deep_direct_js.pdf"
+    clean_pdf = tmp_path / "clean_direct_js.pdf"
+    with open(deep_pdf, "wb") as f:
+        w.write(f)
+
+    pre = pdf_mod.audit_pdf_metadata(str(deep_pdf))
+    assert "/JS" in pre["risk_flags"]
+    assert "/AA" in pre["risk_flags"]
+    assert pdf_mod.scrub_pdf_metadata(str(deep_pdf), str(clean_pdf)) is True
+    post = pdf_mod.audit_pdf_metadata(str(clean_pdf))
+    assert post["risk_flags"] == []
+
+
+def test_cycle_520_query_amp_redaction_leads_dmarc_rua_and_http_header_flags(monkeypatch) -> None:
+    import importlib
+
+    port_mod = importlib.import_module("02_cybersecurity_recon.port_vulnerability_scanner")
+    http_mod = importlib.import_module("03_network_protocols.http_latency_monitor")
+    smtp_mod = importlib.import_module("03_network_protocols.smtp_deliverability_checker")
+    seo_mod = importlib.import_module("06_web_scraping_leads.meta_seo_auditor")
+    lead_mod = importlib.import_module("06_web_scraping_leads.lead_contact_extractor")
+
+    # 1. URL query secret scrubbing stops at '&' across recon/protocol/SEO modules while preserving non-auth=keep
+    url_sample = "https://example.org/cb?token=secVal99&next=dashboard&non-auth=keep&auth=RealAuth77"
+    for fn in (
+        port_mod.redact_public_ips,
+        http_mod._redact_sensitive,
+        smtp_mod.redact_public_ips,
+        seo_mod._redact_sensitive,
+    ):
+        scrubbed = fn(url_sample)
+        assert "secVal99" not in scrubbed
+        assert "RealAuth77" not in scrubbed
+        assert "&next=dashboard&non-auth=keep&auth=[REDACTED" in scrubbed
+        assert "[REDACTED" in fn("Bearer tokBearer99&keep=1")
+        assert "&keep=1" in fn("Bearer tokBearer99&keep=1")
+
+    # 2. HTTP header weakness flags (X-Frame-Options ALLOWALL, X-Content-Type-Options invalid, CORS null)
+    hdrs = http_mod.audit_response_headers(
+        "HTTP/1.1 200 OK\r\n"
+        "X-Frame-Options: ALLOWALL\r\n"
+        "X-Content-Type-Options: sniff\r\n"
+        "Access-Control-Allow-Origin: null\r\n\r\n"
+    )
+    assert hdrs["xfo_weak"] is True
+    assert hdrs["xcto_weak"] is True
+    assert hdrs["cors_null_origin"] is True
+
+    # 3. SMTP DMARC rua= uses tag-boundary matching and multi-chunk TXT quote joining
+    monkeypatch.setattr(
+        smtp_mod,
+        "query_txt_record",
+        lambda name: (
+            ["v=dmarc1; p=reject; x-rua=mailto:fake@example.org"]
+            if name.startswith("_dmarc.")
+            else (["v=spf1 ip4:198.51.100.1 -all"] if not name.startswith("_mta-sts.") else [])
+        ),
+    )
+    smtp_res = smtp_mod.check_spf_dmarc("example.org")
+    assert any("rua=" in w for w in smtp_res["dmarc_warnings"])
+
+    # 4. Lead extractor filters package versions (react@18.2.0) and normalizes Arabic numerals for phones
+    html_sample = (
+        '<html><body><p>CDN react@18.2.0 icon@1.0.woff2 '
+        'Contact support@sales-corp.org or CEO ahmed@sales-corp.org '
+        'Phone: ٠١٠١٢٣٤٥٦٧٨</p></body></html>'
+    )
+    extracted = lead_mod.extract_contacts_from_html(html_sample, "https://sales-corp.org")
+    assert extracted["emails"] == ["ahmed@sales-corp.org", "support@sales-corp.org"]
+    assert "01012345678" in extracted["phones"]
+
+
+
+
+
+
+
+

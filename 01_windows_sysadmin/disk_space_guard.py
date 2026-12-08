@@ -24,13 +24,21 @@ _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
-    """Return True if path is a symlink or Windows NTFS junction/reparse point."""
+    """Return True if path is a symlink or NTFS junction/symlink (ignoring benign cloud-sync tags)."""
+    import stat
     try:
-        if path.is_symlink():
+        if os.path.islink(path):
             return True
-        st = path.lstat()
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
         attrs = getattr(st, "st_file_attributes", 0)
-        return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            tag = getattr(st, "st_reparse_tag", 0)
+            return tag in (0, 0xA0000003, 0xA000000C)
+        return False
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
 
@@ -76,9 +84,16 @@ def compute_file_hash(path: Path, chunk_size: int = 65536) -> str:
 
 def scan_storage(target_dir: str, top_n: int = 20, min_size_mb: float = 0.0) -> Dict[str, Any]:
     """Scan directory for largest files and extension distribution without traversing junctions."""
-    target_path = Path(target_dir).resolve()
+    raw_p = Path(target_dir)
+    if _is_reparse_or_symlink(raw_p):
+        raise ValueError(f"Refusing symlink or NTFS reparse root directory: {target_dir}")
+    target_path = raw_p.resolve()
     if not target_path.exists():
         raise FileNotFoundError(f"Target directory does not exist: {target_dir}")
+    if isinstance(top_n, bool):
+        raise ValueError("top_n must be a positive integer.")
+    if isinstance(min_size_mb, bool):
+        raise ValueError("min_size_mb must be numeric.")
 
     safe_top = max(1, min(int(top_n), 500))
     total_bytes = 0
@@ -139,9 +154,14 @@ def scan_storage(target_dir: str, top_n: int = 20, min_size_mb: float = 0.0) -> 
 
 def _group_duplicates(target_dir: str, min_size_kb: int = 10) -> List[Tuple[str, int, List[str]]]:
     """Three-stage duplicate detector: exact size -> 4KB head/tail hash -> full SHA-256."""
-    target_path = Path(target_dir).resolve()
+    raw_p = Path(target_dir)
+    if _is_reparse_or_symlink(raw_p):
+        raise ValueError(f"Refusing symlink or NTFS reparse root directory: {target_dir}")
+    target_path = raw_p.resolve()
     if not target_path.exists():
         raise FileNotFoundError(f"Target directory does not exist: {target_dir}")
+    if isinstance(min_size_kb, bool):
+        raise ValueError("min_size_kb must be an integer.")
 
     size_map: Dict[int, List[Path]] = defaultdict(list)
     min_size_bytes = max(0, int(min_size_kb)) * 1024

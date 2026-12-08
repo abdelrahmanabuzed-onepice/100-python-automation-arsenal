@@ -29,7 +29,7 @@ _PRIVATE_NETS = (
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),
 )
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IPV4_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
 
 
 def _configure_stdio() -> None:
@@ -71,7 +71,7 @@ def run_git_command(args: List[str], repo_path: str, timeout: float = 15.0) -> s
         check=False,
     )
     if res.returncode != 0:
-        raise RuntimeError(f"Git command failed: {res.stderr.strip()}")
+        raise RuntimeError(f"Git command failed: {_redact_public_ips(res.stderr.strip())}")
     return res.stdout
 
 

@@ -55,12 +55,33 @@ def _extract_signed_coords(gps_raw: dict) -> Optional[Dict[str, float]]:
     return {"lat": lat, "lon": lon}
 
 
+def _is_reparse_or_symlink(path_val: Path) -> bool:
+    import stat as _stat
+    s = str(path_val)
+    if os.path.islink(s):
+        return True
+    try:
+        st = os.lstat(s)
+    except OSError:
+        return False
+    if _stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & 0x400:
+        return getattr(st, "st_reparse_tag", 0) in (0, 0xA0000003, 0xA000000C)
+    return False
+
+
 def audit_image_exif(image_path: str) -> Dict[str, Any]:
     """Inspect image for EXIF, nested GPS/Exif IFDs, and PNG text chunks."""
     if not HAS_PIL:
         raise ImportError("pillow is required for EXIF processing.")
+    if not isinstance(image_path, str) or not image_path.strip() or any(ord(c) < 32 or ord(c) == 127 for c in image_path):
+        raise ValueError("Invalid image path.")
 
     p = Path(image_path)
+    if _is_reparse_or_symlink(p):
+        raise ValueError("Refusing symlink/reparse image path.")
     if not p.exists():
         raise FileNotFoundError(f"File not found: {image_path}")
 
@@ -136,6 +157,8 @@ def strip_image_exif(src_path: Path, dest_path: Path) -> bool:
     """Apply EXIF orientation visually, purge EXIF/GPS/PNG text metadata, and write atomically."""
     if not HAS_PIL:
         raise ImportError("pillow is required.")
+    if _is_reparse_or_symlink(src_path) or _is_reparse_or_symlink(dest_path) or _is_reparse_or_symlink(dest_path.absolute().parent):
+        return False
 
     try:
         with Image.open(src_path) as raw_img:
@@ -174,10 +197,11 @@ def audit_directory(dir_path: Path) -> Dict[str, Any]:
     reports: List[Dict[str, Any]] = []
     gps_exposed = 0
     metadata_found = 0
-    for root, _, files in os.walk(dir_path):
+    for root, dirs, files in os.walk(dir_path):
+        dirs[:] = [d for d in dirs if not _is_reparse_or_symlink(Path(root) / d)]
         for fname in sorted(files):
             fp = Path(root) / fname
-            if fp.suffix.lower() in SUPPORTED_EXTS:
+            if fp.suffix.lower() in SUPPORTED_EXTS and not _is_reparse_or_symlink(fp):
                 rep = audit_image_exif(str(fp))
                 reports.append(rep)
                 if rep.get("has_gps"):

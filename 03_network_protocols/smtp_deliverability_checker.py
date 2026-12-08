@@ -36,11 +36,47 @@ _PRIVATE_NETS = (
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
 )
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f:.]{0,15}(?![0-9A-Fa-f:.])")
+_IPV4_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
+_BRACKETED_IPV6_RE = re.compile(r"\[([0-9A-Fa-f:.]{2,45})(?:%[A-Za-z0-9_.-]+)?\]")
+_IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f:.]{0,15}(?:%[A-Za-z0-9_.-]+)?)(?![0-9A-Fa-f:.])")
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)([^/\s@?#]+@)")
+_NONNUMERIC_PORT_USERINFO_RE = re.compile(r"(?i)(nonnumeric port:\s*['\"]?)((?!\[REDACTED\b)[^/'\"@\s]+@)")
+_BEARER_KV_RE = re.compile(
+    r"(?i)("
+    r"\b(?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token|apikey|api-key)\s+)?"
+    r"|(?<!-)\b(?:x-goog-api-key|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|api-key)\s*:\s*"
+    r"|(?<!-)\bBearer\s+"
+    r"|(?<=-)\bBearer\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r"|(?<!-)\b(?:Basic|Token|ApiKey|Api-Key)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r")(?!\[REDACTED\b|(?:bearer|basic|token|apikey|api-key)\s+\[REDACTED\b)([^\s&,;'\"\]\)}]+)"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)("
+    r"(?:^|(?<=[\s(\[{,;\"'=]))--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|x[-_]csrf[-_]token|x?[_-]?csrftoken|x?[_-]?xsrf[_-]?token|x[-_]auth[-_]token|session[_-]?token|id[_-]?token|csrf[_-]?token|db[-_]?password|proxy[-_]pass(?:word)?|smtp[-_]pass(?:word)?|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|token|password|passwd|pwd|pass|secret|auth)\s*(?:=|\s+)\s*[\"']?"
+    r"|(?<![A-Za-z0-9_-])(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|x[-_]csrf[-_]token|x?[_-]?csrftoken|x?[_-]?xsrf[_-]?token|x[-_]auth[-_]token|session[_-]?token|id[_-]?token|csrf[_-]?token|db[-_]?password|proxy[-_]pass(?:word)?|smtp[-_]pass(?:word)?|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|token|password|passwd|pwd|pass|secret|auth)[\"']?\s*[:=]\s*[\"']?"
+    r"|(?<=-)(?<!\bnon-)\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|x[-_]csrf[-_]token|x?[_-]?csrftoken|x?[_-]?xsrf[_-]?token|x[-_]auth[-_]token|session[_-]?token|id[_-]?token|csrf[_-]?token|db[-_]?password|proxy[-_]pass(?:word)?|smtp[-_]pass(?:word)?|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|token|password|passwd|pwd|pass|secret|auth)[\"']?\s*[:=]\s*[\"']?(?=(?-i:[^\s&,;'\"\]\)}]*(?:[\d_~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r")"
+    r"(?!\[REDACTED\b|(?:bearer|basic|token|apikey|api-key)\s+\[REDACTED\b)([^\s&,;'\"\]\)}]+)"
+)
+_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|"
+    r"pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
+    r"AQ\.[A-Za-z0-9_-]{12,}|SG\.(?:[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})|hf_[A-Za-z0-9_-]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$|;|,|\]|\}|\)|\"|'|\s))([^/\r\n\s\"';\]},)]+)"
+)
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|<USER>|\[REDACTED-USER\])(?:[\\/]|$|;|,|\]|\}|\)|\"|'|\s))([^\\/:*?\"<>|\r\n;\]},)]+)",
+    re.IGNORECASE,
+)
 
 
 def _is_private_ip(token: str) -> bool:
+    if not isinstance(token, str):
+        return True
     try:
         addr = ipaddress.ip_address(token.strip("[]").split("%", 1)[0])
     except ValueError:
@@ -53,7 +89,11 @@ def _is_private_ip(token: str) -> bool:
 
 
 def redact_public_ips(text: str) -> str:
-    """Replace public IPv4/IPv6 addresses with [REDACTED-IP] using an explicit private allowlist."""
+    """Replace public IPv4/IPv6 addresses, secrets, and user paths with [REDACTED-*]."""
+    if not isinstance(text, str):
+        if text is None:
+            return ""
+        text = str(text)
     if not text:
         return text
 
@@ -65,7 +105,15 @@ def redact_public_ips(text: str) -> str:
         tok = match.group(0)
         return tok if _is_private_ip(tok) else "[REDACTED-IP]"
 
-    cleaned = _IPV6_RE.sub(_sub_v6, text)
+    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED-SECRET]@", text)
+    cleaned = _NONNUMERIC_PORT_USERINFO_RE.sub(r"\1[REDACTED-SECRET]@", cleaned)
+    cleaned = _BEARER_KV_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
+    cleaned = _TOKEN_RE.sub("[REDACTED-SECRET]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _BRACKETED_IPV6_RE.sub(_sub_v6, cleaned)
+    cleaned = _IPV6_RE.sub(_sub_v6, cleaned)
     return _IPV4_RE.sub(_sub_v4, cleaned)
 
 
@@ -97,8 +145,10 @@ def query_txt_record(name: str) -> List[str]:
     try:
         r = dns.resolver.Resolver()
         r.nameservers = ['8.8.8.8', '1.1.1.1']
+        r.timeout = 3.0
+        r.lifetime = 3.0
         answers = r.resolve(name, 'TXT')
-        return [str(txt.to_text()).strip('"') for txt in answers]
+        return [re.sub(r'"\s+"', "", str(txt.to_text()).strip().strip('"')).strip() for txt in answers]
     except Exception:
         return []
 
@@ -171,7 +221,7 @@ def _audit_dkim_txt(record: Optional[str], selector: str) -> Dict[str, Any]:
 def check_spf_dmarc(domain: str, dkim_selectors: Optional[List[str]] = None) -> Dict[str, Any]:
     """Check and grade SPF, DMARC, MTA-STS, and optional DKIM selector records."""
     records = query_txt_record(domain)
-    spf = [r for r in records if r.lower().startswith("v=spf1")]
+    spf = [r for r in records if r.lower() == "v=spf1" or r.lower().startswith("v=spf1 ")]
     spf_raw = spf[0] if spf else None
     spf_policy, spf_status = _classify_spf(spf_raw)
     spf_lookups = _count_spf_lookups(spf_raw)
@@ -190,11 +240,21 @@ def check_spf_dmarc(domain: str, dkim_selectors: Optional[List[str]] = None) -> 
     if len(dmarc) > 1:
         dmarc_warnings.append(f"Multiple DMARC records ({len(dmarc)}) detected.")
     if dmarc_raw:
-        if "rua=" not in dmarc_raw.lower():
+        if not re.search(r"(?:^|[\s;])rua\s*=", dmarc_raw, re.IGNORECASE):
             dmarc_warnings.append("Missing 'rua=' aggregate reporting URI.")
         m_pct = re.search(r"(?:^|;)\s*pct\s*=\s*(\d+)", dmarc_raw, re.IGNORECASE)
-        if m_pct and int(m_pct.group(1)) < 100:
-            dmarc_warnings.append(f"Partial DMARC enforcement (pct={m_pct.group(1)}%).")
+        if m_pct:
+            pct_val = int(m_pct.group(1))
+            if pct_val == 0 and dmarc_policy in ("reject", "quarantine"):
+                dmarc_status = "weak"
+                dmarc_warnings.append(
+                    f"DMARC 'pct=0' nullifies 'p={dmarc_policy}' enforcement (0% of mail protected)."
+                )
+            elif pct_val < 100:
+                dmarc_warnings.append(f"Partial DMARC enforcement (pct={pct_val}%).")
+        m_sp = re.search(r"(?:^|;)\s*sp\s*=\s*([a-zA-Z]+)", dmarc_raw, re.IGNORECASE)
+        if m_sp and m_sp.group(1).lower() == "none" and dmarc_policy in ("reject", "quarantine"):
+            dmarc_warnings.append("Subdomain DMARC override 'sp=none' weakens subdomain spoofing protection.")
 
     sts_records = [r for r in query_txt_record(f"_mta-sts.{domain}") if "stsv1" in r.lower()]
     sts_raw = sts_records[0] if sts_records else None
@@ -227,9 +287,24 @@ def check_spf_dmarc(domain: str, dkim_selectors: Optional[List[str]] = None) -> 
 def probe_smtp_recipient(mx_host: str, recipient: str, sender: str = "verify@test.local",
                          port: int = 25, timeout: float = 6.0) -> Dict[str, Any]:
     """Connect to MX host, perform EHLO and test recipient acceptance."""
+    import math
+
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid SMTP port (expected int 1..65535): {port!r}")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(float(timeout))
+        or float(timeout) <= 0
+    ):
+        raise ValueError(f"Invalid SMTP timeout (expected positive finite seconds): {timeout!r}")
     for field_val in (mx_host, recipient, sender):
-        if any(ch in field_val for ch in ("\r", "\n", "\x00")):
-            raise ValueError("SMTP address/host contains forbidden control characters (CRLF/NUL).")
+        raw_f = field_val if isinstance(field_val, str) else ""
+        low_f = raw_f.lower()
+        if any(ch in raw_f for ch in ("\r", "\n", "\x00", "\t")) or any(
+            tok in low_f for tok in ("%0d", "%0a", "%00", "%09")
+        ):
+            raise ValueError("SMTP address/host contains forbidden control characters (CRLF/NUL/TAB).")
     info = {
         "mx_host": redact_public_ips(mx_host),
         "port": port,

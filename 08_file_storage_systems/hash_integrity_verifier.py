@@ -26,7 +26,7 @@ import sys
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 ALLOWED_ALGORITHMS = frozenset({"sha256", "sha512", "sha384", "sha1", "md5"})
-_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_IPV4_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
 _LOCAL_IPV4_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -54,10 +54,18 @@ def _redact_public_ips(text: str) -> str:
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
+    import stat
+    if os.path.islink(path):
+        return True
     try:
         st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
         attrs = getattr(st, "st_file_attributes", 0)
-        return os.path.islink(path) or bool(attrs & 0x400)
+        if attrs & 0x400:
+            tag = getattr(st, "st_reparse_tag", 0)
+            return tag in (0, 0xA0000003, 0xA000000C)
+        return False
     except OSError:
         return True
 
