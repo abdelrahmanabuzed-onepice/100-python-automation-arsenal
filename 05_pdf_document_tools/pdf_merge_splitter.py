@@ -11,6 +11,8 @@ Local document manipulation utility for office workflows and confidentiality:
 Keywords: pdf merger, pdf splitter, page extractor, pdf tools, office automation
 """
 
+from __future__ import annotations
+
 import os
 import re
 import stat

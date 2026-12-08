@@ -151,7 +151,8 @@ def analyze_git_repo(
         authors_counter[author] += 1
         type_counter[classify_commit_subject(subject)] += 1
         try:
-            dt = datetime.fromisoformat(date_str)
+            iso_val = f"{date_str[:-1]}+00:00" if date_str.endswith("Z") else date_str
+            dt = datetime.fromisoformat(iso_val)
             weekday_counter[dt.strftime("%a")] += 1
             hour_counter[dt.hour] += 1
             timestamps.append(dt)

@@ -298,13 +298,17 @@ def test_port_vulnerability_scanner_single_socket_risk_and_redaction():
         srv.listen(1)
         port = srv.getsockname()[1]
 
+        ready = threading.Event()
+
         def serve():
+            ready.set()
             conn, _ = srv.accept()
             with conn:
                 conn.sendall(b"220 mail.local ESMTP 93.184.216.34\r\n")
 
         t = threading.Thread(target=serve, daemon=True)
         t.start()
+        ready.wait(timeout=1.0)
         res = mod.run_port_scan("127.0.0.1", [port], concurrency=2, timeout=1.5)
         t.join(timeout=2.0)
 
